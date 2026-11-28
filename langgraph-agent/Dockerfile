@@ -1,0 +1,11 @@
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY langgraph-agent/requirements.txt ./requirements.txt
+RUN pip install -r requirements.txt
+COPY langgraph-agent/app.py langgraph-agent/rag_pipeline.py ./
+RUN useradd --system --create-home --uid 10001 app && mkdir /models && chown app:app /models
+ENV HOME=/models HF_HOME=/models XDG_CACHE_HOME=/models/.cache
+USER app
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "18100"]

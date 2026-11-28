@@ -1,0 +1,15 @@
+**/target
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/*.pyc
+.cache
+.env
+deploy/deploy.env
+deploy/config/*.json
+data
+*.db
+*.db-*
+*.log
+*.key

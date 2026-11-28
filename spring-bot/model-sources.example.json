@@ -1,0 +1,10 @@
+{
+  "REPLACE_WITH_API_ME_ID": [
+    {
+      "id": "account_pool",
+      "models": ["chat-default"],
+      "baseUrl": "http://127.0.0.1:18200/v1",
+      "apiKeyEnv": "BOT_GATEWAY_KEY"
+    }
+  ]
+}

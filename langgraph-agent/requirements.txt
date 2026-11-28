@@ -1,0 +1,10 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+langgraph>=0.6,<2
+langchain-openai>=0.3,<2
+httpx>=0.28,<1
+pypdf>=5,<7
+python-docx>=1.1,<2
+fastembed>=0.9,<1
+langchain-text-splitters>=1.2,<2
+markdown-it-py>=4,<5

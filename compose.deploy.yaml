@@ -1,0 +1,108 @@
+name: spring-langgraph-bot-deploy
+
+services:
+  init-data:
+    image: busybox:1.37
+    command: ["sh", "-c", "if [ ! -s /bot/bot.key ]; then head -c 32 /dev/urandom > /bot/bot.key; fi; chmod 600 /bot/bot.key; chown -R 10001:10001 /bot /gateway"]
+    volumes:
+      - bot_data:/bot
+      - gateway_data:/gateway
+    restart: "no"
+
+  rag-postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: bot_rag
+      POSTGRES_USER: bot_rag
+      POSTGRES_PASSWORD: ${RAG_PG_PASSWORD:?Set RAG_PG_PASSWORD in deploy/deploy.env}
+    volumes:
+      - rag_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bot_rag -d bot_rag"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  spring-gateway:
+    build:
+      context: .
+      dockerfile: spring-gateway/Dockerfile
+    env_file: deploy/deploy.env
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SPRING_GATEWAY_PORT: 18200
+      SPRING_GATEWAY_CONFIG_FILE: /config/gateway.json
+      SPRING_GATEWAY_USAGE_DB: /data/gateway-usage.db
+    volumes:
+      - ./deploy/config/gateway.json:/config/gateway.json:ro
+      - gateway_data:/data
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  langgraph-agent:
+    build:
+      context: .
+      dockerfile: langgraph-agent/Dockerfile
+    env_file: deploy/deploy.env
+    environment:
+      AGENT_GATEWAY_HOST: spring-gateway
+    volumes:
+      - model_cache:/models
+    depends_on:
+      - spring-gateway
+    restart: unless-stopped
+
+  spring-bot:
+    build:
+      context: .
+      dockerfile: spring-bot/Dockerfile
+    env_file: deploy/deploy.env
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      PORT: 18080
+      BOT_DB_PATH: /data/accounts.db
+      BOT_MASTER_KEY_FILE: /data/bot.key
+      BOT_MODEL_SOURCES_FILE: /config/model-sources.json
+      BOT_AGENT_HOST: langgraph-agent
+      BOT_GATEWAY_HOST: spring-gateway
+      RAG_PG_HOST: rag-postgres
+      AGENT_URL: http://langgraph-agent:18100
+      RAG_PG_JDBC_URL: jdbc:postgresql://rag-postgres:5432/bot_rag
+      RAG_PG_USER: bot_rag
+      RAG_PG_PASSWORD: ${RAG_PG_PASSWORD:?Set RAG_PG_PASSWORD in deploy/deploy.env}
+      RAG_VECTOR_DIMENSIONS: 384
+    volumes:
+      - bot_data:/data
+      - ./deploy/config/model-sources.json:/config/model-sources.json:ro
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+      rag-postgres:
+        condition: service_healthy
+      langgraph-agent:
+        condition: service_started
+    restart: unless-stopped
+
+  nginx:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "${PUBLIC_BIND_IP:-127.0.0.1}:${PUBLIC_PORT:-8088}:80"
+    depends_on:
+      - spring-bot
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  bot_data:
+  gateway_data:
+  rag_pg_data:
+  model_cache:

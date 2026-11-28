@@ -1,0 +1,280 @@
+"""Full local smoke: Spring login/Bot -> LangGraph -> Spring gateway -> mock providers."""
+
+import json
+import os
+import contextlib
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+
+from test_langgraph_integration import ROOT, Upstream, wait_port
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def start(command, env, cwd):
+    return subprocess.Popen(command, env=env, cwd=cwd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    local_embedding = os.environ.get("RAG_TEST_LOCAL_EMBEDDING") == "1"
+    pg_password = secrets.token_urlsafe(24)
+    container = subprocess.check_output([
+        "docker", "run", "--rm", "-d", "-e", f"POSTGRES_PASSWORD={pg_password}",
+        "-e", "POSTGRES_USER=bot_rag", "-e", "POSTGRES_DB=bot_rag",
+        "-p", "127.0.0.1::5432", "pgvector/pgvector:pg16"], text=True).strip()
+    pg_port = subprocess.check_output(["docker", "port", container, "5432/tcp"], text=True).strip().rsplit(":", 1)[1]
+    for _ in range(100):
+        ready = subprocess.run(["docker", "exec", container, "pg_isready", "-U", "bot_rag", "-d", "bot_rag"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if ready.returncode == 0:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("pgvector container did not become ready")
+    providers = [ThreadingHTTPServer(("127.0.0.1", 0), Upstream) for _ in range(2)]
+    for server in providers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    processes = []
+    try:
+        with contextlib.nullcontext(tempfile.mkdtemp(prefix="spring-full-chain-")) as temp_dir:
+            temp = Path(temp_dir)
+            main_db = temp / "accounts.db"
+            bot_key = temp / "bot-key.bin"
+            bot_key.write_bytes(os.urandom(32))
+            gateway_port, bot_port, agent_port = free_port(), free_port(), free_port()
+            gateway_config = temp / "gateway.json"
+            gateway_config.write_text(json.dumps({
+                "keys": [{"id": "alice", "ownerUserId": "smoke-owner", "secretEnv": "SMOKE_GATEWAY_KEY",
+                          "enabled": True, "models": ["smoke-model"], "requestsPerMinute": 20,
+                          "maxRequestsTotal": 20}],
+                "providers": [
+                    {"id": "first", "baseUrl": f"http://127.0.0.1:{providers[0].server_port}/v1",
+                     "apiKeyEnv": "SMOKE_PROVIDER_1_KEY", "enabled": True},
+                    {"id": "second", "baseUrl": f"http://127.0.0.1:{providers[1].server_port}/v1",
+                     "apiKeyEnv": "SMOKE_PROVIDER_2_KEY", "enabled": True}],
+                "routes": [{"keyId": "alice", "model": "smoke-model", "candidates": [
+                    {"provider": "first", "upstreamModel": "fail-native"},
+                    {"provider": "second", "upstreamModel": "success-native"}]}]
+            }), encoding="utf-8")
+            sources = temp / "sources.json"
+            sources.write_text("{}", encoding="utf-8")
+            gateway_jar = ROOT / "spring-gateway" / "target" / "spring-gateway-0.1.0-SNAPSHOT.jar"
+            bot_jar = ROOT / "spring-bot" / "target" / "spring-bot-0.1.0-SNAPSHOT.jar"
+            assert gateway_jar.is_file() and bot_jar.is_file(), "Build both Spring jars first"
+            gateway_env = os.environ.copy()
+            gateway_env.update(SPRING_GATEWAY_PORT=str(gateway_port),
+                               SPRING_GATEWAY_CONFIG_FILE=str(gateway_config),
+                               SPRING_GATEWAY_USAGE_DB=str(temp / "usage.db"),
+                               SMOKE_GATEWAY_KEY="smoke-gateway-key",
+                               SMOKE_PROVIDER_1_KEY="provider-1-key", SMOKE_PROVIDER_2_KEY="provider-2-key")
+            bot_env = os.environ.copy()
+            bot_env.update(PORT=str(bot_port), BOT_DB_PATH=str(main_db),
+                           BOT_MASTER_KEY_FILE=str(bot_key), AGENT_URL=f"http://127.0.0.1:{agent_port}",
+                           AGENT_SERVICE_TOKEN="full-chain-agent-token", BOT_MODEL_SOURCES_FILE=str(sources),
+                           BOT_ADMIN_USERNAME="alice", BOT_ADMIN_PASSWORD="test-password-long",
+                           RAG_PG_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{pg_port}/bot_rag",
+                           RAG_PG_USER="bot_rag", RAG_PG_PASSWORD=pg_password,
+                           RAG_VECTOR_DIMENSIONS="384" if local_embedding else "2",
+                           SMOKE_GATEWAY_KEY="smoke-gateway-key")
+            agent_env = os.environ.copy()
+            agent_env["AGENT_SERVICE_TOKEN"] = "full-chain-agent-token"
+            if local_embedding:
+                agent_env.pop("RAG_EMBEDDING_BASE_URL", None)
+                agent_env.pop("RAG_EMBEDDING_MODEL", None)
+            else:
+                agent_env["RAG_EMBEDDING_BASE_URL"] = f"http://127.0.0.1:{providers[1].server_port}/v1"
+                agent_env["RAG_EMBEDDING_MODEL"] = "smoke-embedding"
+            python = sys.executable
+            for command, env, cwd, name, port in [
+                (["java", "-jar", str(gateway_jar)], gateway_env, ROOT / "spring-gateway", "gateway", gateway_port),
+                ([python, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(agent_port)],
+                 agent_env, ROOT / "langgraph-agent", "agent", agent_port),
+                (["java", "-jar", str(bot_jar)], bot_env, ROOT / "spring-bot", "bot", bot_port),
+            ]:
+                process = start(command, env, cwd)
+                processes.append(process)
+                wait_port(port, process)
+            with httpx.Client(base_url=f"http://127.0.0.1:{bot_port}", follow_redirects=False, timeout=10) as client:
+                csrf = client.get("/api/csrf").json()
+                login = client.post("/login", data={"username": "alice", "password": "test-password-long",
+                                                     csrf["parameterName"]: csrf["token"]})
+                assert login.status_code in (302, 303), login.text
+                user_id = client.get("/api/me").json()["id"]
+                assert user_id
+                sources.write_text(json.dumps({user_id: [{"id": "account_pool",
+                    "models": ["smoke-model"], "baseUrl": f"http://127.0.0.1:{gateway_port}/v1",
+                    "apiKeyEnv": "SMOKE_GATEWAY_KEY"}]}), encoding="utf-8")
+                csrf = client.get("/api/csrf").json()
+                headers = {csrf["headerName"]: csrf["token"]}
+                directory = client.get("/api/bot-data/model-sources")
+                assert directory.status_code == 200 and directory.json()[0]["models"] == ["smoke-model"]
+                assert "smoke-gateway-key" not in directory.text
+                bot = client.post("/api/bot-data/bots", headers=headers, json={
+                    "name": "Smoke Agent", "defaultModel": "smoke-model", "modelSource": "account_pool",
+                    "mode": "agent", "tools": ["calculate"]})
+                assert bot.status_code == 201, bot.text
+                bot_id = bot.json()["id"]
+                conversation = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
+                                           json={"title": "Smoke"})
+                assert conversation.status_code == 201, conversation.text
+                conv_id = conversation.json()["id"]
+                base = f"/api/bot-data/bots/{bot_id}/conversations/{conv_id}"
+                chat = client.post(base + "/chat", headers=headers,
+                                   json={"text": "What is 2 * 3?", "requestId": "full_chain_smoke_123456"})
+                assert chat.status_code == 201, chat.text
+                turn_id = chat.json()["id"]
+                for _ in range(150):
+                    turn = client.get(base + f"/turns/{turn_id}").json()
+                    if turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert turn["status"] == "done", turn
+                messages = client.get(base + "/messages").json()
+                tools = client.get(base + f"/turns/{turn_id}/tools").json()
+                assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == "Result 6", messages
+                assert tools[0]["name"] == "calculate" and tools[0]["ok"] is True, tools
+                assert any(request["model"] == "fail-native" for _, request in Upstream.calls)
+                assert any(request["model"] == "success-native" for _, request in Upstream.calls)
+                document = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
+                                       files={"file": ("facts.txt", b"The project mascot is cobalt fox.", "text/plain")})
+                assert document.status_code == 201, document.text
+                if local_embedding:
+                    assert document.json()["embeddingModel"] == "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+                doc_id = document.json()["id"]
+                assert client.get(f"/api/bot-data/bots/{bot_id}/knowledge").json()[0]["id"] == doc_id
+                rag = client.post(base + "/chat", headers=headers,
+                                  json={"text": "What is the project mascot?", "requestId": "full_chain_rag_123456"})
+                assert rag.status_code == 201, rag.text
+                rag_id = rag.json()["id"]
+                for _ in range(150):
+                    rag_turn = client.get(base + f"/turns/{rag_id}").json()
+                    if rag_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert rag_turn["status"] == "done", rag_turn
+                rag_messages = client.get(base + "/messages").json()
+                assert rag_messages[-1]["content"] == "The mascot is cobalt fox [来源1].", rag_messages
+                rag_sources = client.get(base + f"/turns/{rag_id}/sources").json()
+                assert len(rag_sources) == 1 and rag_sources[0]["documentId"] == doc_id, rag_sources
+                chunk = client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/chunks/1").json()
+                assert "cobalt fox" in chunk["text"]
+                assert any("cobalt fox" in str(request.get("messages", "")) for _, request in Upstream.calls
+                           if request.get("model") == "success-native")
+                stored = subprocess.check_output(["docker", "exec", container, "psql", "-U", "bot_rag",
+                    "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_chunks"], text=True).strip()
+                assert stored == "1", stored
+                replaced = client.post(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/replace",
+                                       headers=headers, files={"file": ("facts-v2.txt", b"The mascot is silver owl.", "text/plain")})
+                assert replaced.status_code == 200, replaced.text
+                replacement_id = replaced.json()["id"]
+                assert replacement_id != doc_id
+                assert client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/chunks/1").status_code == 404
+                assert "silver owl" in client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{replacement_id}/chunks/1").json()["text"]
+                assert client.get(base + f"/turns/{rag_id}/sources").json()[0]["documentId"] == doc_id
+                assert client.post(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/replace", headers=headers,
+                                   files={"file": ("facts.txt", b"Anything", "text/plain")}).status_code == 404
+                if local_embedding:
+                    markdown = ("# Nginx deployment\n\n## Routing and transport\n\n"
+                                "| Route | Target | Requirements |\n| --- | --- | --- |\n"
+                                "| `/boost-bot/` | FastAPI | 512 connection cap and no buffering |\n")
+                    md = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
+                                     files={"file": ("routing.md", markdown.encode(), "text/markdown")})
+                    assert md.status_code == 201, md.text
+                    md_id = md.json()["id"]
+                    md_chat = client.post(base + "/chat", headers=headers,
+                                          json={"text": "What is the connection cap for /boost-bot/?",
+                                                "requestId": "full_chain_markdown_123456"})
+                    assert md_chat.status_code == 201, md_chat.text
+                    md_turn_id = md_chat.json()["id"]
+                    for _ in range(150):
+                        md_turn = client.get(base + f"/turns/{md_turn_id}").json()
+                        if md_turn["status"] in ("done", "error"):
+                            break
+                        time.sleep(0.1)
+                    assert md_turn["status"] == "done", md_turn
+                    md_sources = client.get(base + f"/turns/{md_turn_id}/sources").json()
+                    assert any(source["documentId"] == md_id and "512 connection cap" in
+                               client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{md_id}/chunks/{source['ordinal']}").json()["text"]
+                               for source in md_sources), md_sources
+                    assert client.delete(f"/api/bot-data/bots/{bot_id}/knowledge/{md_id}", headers=headers).status_code == 204
+                deleted = client.delete(f"/api/bot-data/bots/{bot_id}/knowledge/{replacement_id}", headers=headers)
+                assert deleted.status_code == 204, deleted.text
+                assert client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{replacement_id}/chunks/1").status_code == 404
+                assert client.get(base + f"/turns/{rag_id}/sources").json()[0]["documentId"] == doc_id
+                after_delete = subprocess.check_output(["docker", "exec", container, "psql", "-U", "bot_rag",
+                    "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_chunks"], text=True).strip()
+                assert after_delete == "0", after_delete
+                member = client.post("/api/admin/users", headers=headers,
+                                     json={"username": "bob", "password": "other-password-long"})
+                assert member.status_code == 201, member.text
+                with httpx.Client(base_url=f"http://127.0.0.1:{bot_port}", follow_redirects=False) as other:
+                    other_csrf = other.get("/api/csrf").json()
+                    other_login = other.post("/login", data={"username": "bob", "password": "other-password-long",
+                                                               other_csrf["parameterName"]: other_csrf["token"]})
+                    assert other_login.status_code in (302, 303)
+                    other_csrf = other.get("/api/csrf").json()
+                    assert other.get(f"/api/bot-data/bots/{bot_id}/knowledge").status_code == 404
+                    assert other.get(base + f"/turns/{rag_id}/sources").status_code == 404
+                    assert other.post(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/replace",
+                                      headers={other_csrf["headerName"]: other_csrf["token"]},
+                                      files={"file": ("intruder.txt", b"Intruder", "text/plain")}).status_code == 404
+                again = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
+                                    files={"file": ("facts.txt", b"The project mascot is cobalt fox.", "text/plain")})
+                assert again.status_code == 201, again.text
+                invalid = client.post(base + "/chat", headers=headers,
+                                      json={"text": "invalid citation test", "requestId": "full_chain_invalid_citation_123456"})
+                assert invalid.status_code == 201, invalid.text
+                invalid_id = invalid.json()["id"]
+                for _ in range(150):
+                    invalid_turn = client.get(base + f"/turns/{invalid_id}").json()
+                    if invalid_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert invalid_turn["status"] == "error", invalid_turn
+                assert not any(message["content"] == "Unsupported [来源9]." for message in client.get(base + "/messages").json())
+                assert client.delete(f"/api/bot-data/bots/{bot_id}", headers=headers).status_code == 200
+                after_bot_delete = subprocess.check_output(["docker", "exec", container, "psql", "-U", "bot_rag",
+                    "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_documents"], text=True).strip()
+                assert after_bot_delete == "0", after_bot_delete
+                print("PASS: document upload -> embedding -> retrieval -> cited answer and source")
+                print("PASS: atomic replacement creates a new document ID and invalid citations fail")
+                print("PASS: another user cannot read Bot documents or turn sources")
+                print("PASS: deleting a Bot removes its pgvector documents")
+                print("PASS: Spring login/Bot -> LangGraph tool -> Spring gateway failover -> saved reply")
+    finally:
+        for process in reversed(processes):
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        for server in providers:
+            server.shutdown()
+            server.server_close()
+        subprocess.run(["docker", "stop", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(20):
+            try:
+                shutil.rmtree(temp_dir)
+                break
+            except PermissionError:
+                time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()

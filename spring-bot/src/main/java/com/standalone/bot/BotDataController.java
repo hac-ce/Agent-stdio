@@ -1,0 +1,124 @@
+package com.standalone.bot;
+
+import java.util.List;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+@RestController
+@RequestMapping("/api/bot-data")
+public class BotDataController {
+    private final BotDataService data;
+    private final ChatEventHub events;
+    private final LangGraphChatExecutor executor;
+    private final KnowledgeService knowledge;
+
+    public BotDataController(BotDataService data, ChatEventHub events, LangGraphChatExecutor executor, KnowledgeService knowledge) {
+        this.data = data;
+        this.events = events;
+        this.executor = executor;
+        this.knowledge = knowledge;
+    }
+
+    @GetMapping("/bots")
+    public List<BotDataService.Bot> bots(Authentication auth) { return data.bots(auth); }
+
+    @PostMapping("/bots")
+    @ResponseStatus(HttpStatus.CREATED)
+    public BotDataService.Bot createBot(Authentication auth, @RequestBody BotDataService.BotInput input) {
+        return data.createBot(auth, input);
+    }
+
+    @GetMapping("/bots/{botId}")
+    public BotDataService.Bot bot(Authentication auth, @PathVariable String botId) { return data.bot(auth, botId); }
+
+    @PutMapping("/bots/{botId}")
+    public BotDataService.Bot updateBot(Authentication auth, @PathVariable String botId,
+                                        @RequestBody BotDataService.BotInput input) {
+        return data.updateBot(auth, botId, input);
+    }
+
+    @DeleteMapping("/bots/{botId}")
+    public void deleteBot(Authentication auth, @PathVariable String botId) {
+        String user = data.ownerId(auth, botId, null);
+        knowledge.removeBot(user, botId);
+        data.deleteBot(auth, botId);
+    }
+
+    @GetMapping("/bots/{botId}/conversations")
+    public List<BotDataService.Conversation> conversations(Authentication auth, @PathVariable String botId) {
+        return data.conversations(auth, botId);
+    }
+
+    @PostMapping("/bots/{botId}/conversations")
+    @ResponseStatus(HttpStatus.CREATED)
+    public BotDataService.Conversation createConversation(Authentication auth, @PathVariable String botId,
+            @RequestBody(required = false) BotDataService.ConversationInput input) {
+        return data.createConversation(auth, botId, input);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/messages")
+    public List<BotDataService.Message> messages(Authentication auth, @PathVariable String botId,
+                                                  @PathVariable String conversationId) {
+        return data.messages(auth, botId, conversationId);
+    }
+
+    @PostMapping("/bots/{botId}/conversations/{conversationId}/chat")
+    public ResponseEntity<BotDataService.ChatTurn> chat(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @RequestBody ChatInput input) {
+        String owner = data.ownerId(auth, botId, conversationId);
+        BotDataService.ChatReceipt receipt = data.submitChat(auth, botId, conversationId,
+                input == null ? null : input.text(), input == null ? null : input.requestId());
+        if (receipt.created()) {
+            events.historyChanged(owner, conversationId);
+        }
+        if (receipt.turn().status().equals("queued"))
+            executor.dispatch(owner, botId, conversationId, receipt.turn().id());
+        return new ResponseEntity<>(receipt.turn(),
+                receipt.created() ? HttpStatus.CREATED : HttpStatus.OK);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}")
+    public BotDataService.ChatTurn turn(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @PathVariable String turnId) {
+        return data.turn(auth, botId, conversationId, turnId);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/tools")
+    public List<BotDataService.ToolCall> toolCalls(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @PathVariable String turnId) {
+        return data.toolCalls(auth, botId, conversationId, turnId);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/sources")
+    public List<KnowledgeService.Source> sources(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @PathVariable String turnId) {
+        return knowledge.sources(auth,botId,conversationId,turnId);
+    }
+
+    @GetMapping(value = "/bots/{botId}/conversations/{conversationId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<SseEmitter> chatEvents(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId) {
+        String owner = data.ownerId(auth, botId, conversationId);
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.TEXT_EVENT_STREAM);
+        headers.setCacheControl(CacheControl.noStore().cachePrivate());
+        headers.set("X-Accel-Buffering", "no");
+        return new ResponseEntity<>(events.subscribe(owner, conversationId), headers, HttpStatus.OK);
+    }
+
+    public record ChatInput(String text, String requestId) {}
+}

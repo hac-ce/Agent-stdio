@@ -1,0 +1,48 @@
+package com.standalone.bot;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+
+@Configuration
+public class SecurityConfig {
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder(12);
+    }
+
+    @Bean
+    UserDetailsService userDetailsService(UserService users) {
+        return username -> {
+            UserService.BotUser account = users.find(username);
+            return User.withUsername(account.username())
+                    .password(account.passwordHash())
+                    .roles(account.role().toUpperCase(java.util.Locale.ROOT))
+                    .disabled(!account.active())
+                    .build();
+        };
+    }
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        return http
+                .authorizeHttpRequests(auth -> auth
+                        .requestMatchers("/api/health", "/api/csrf").permitAll()
+                        .anyRequest().authenticated())
+                .formLogin(form -> form.permitAll())
+                .logout(logout -> logout.permitAll())
+                .exceptionHandling(errors -> {
+                    var unauthorized = new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED);
+                    errors.defaultAuthenticationEntryPointFor(unauthorized, new AntPathRequestMatcher("/api/**"));
+                })
+                .build();
+    }
+}

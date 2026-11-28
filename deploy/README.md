@@ -1,0 +1,24 @@
+# Nginx + Docker Compose 部署
+
+`compose.deploy.yaml` 构建 Vue/Nginx、Spring Bot、LangGraph Agent、Spring Gateway，并启动独立 PostgreSQL。只有 Nginx 端口映射到宿主机；Nginx 把 `/api/`、`/login`、`/logout` 代理到 Spring Bot，对 SSE 事件关闭缓冲。浏览器使用同一来源的 Cookie 与 CSRF。容器内服务通过 Compose DNS 互访；允许的内部主机名由精确匹配的环境变量指定，本机开发默认仍只允许回环地址。
+
+首次部署创建配置文件。已有文件不要覆盖：
+
+```powershell
+cd D:\codefile\agent-learning\spring-langgraph-bot
+if (-not (Test-Path .\deploy\deploy.env)) { Copy-Item .\deploy\deploy.env.example .\deploy\deploy.env }
+if (-not (Test-Path .\deploy\config\model-sources.json)) { Copy-Item .\deploy\config\model-sources.example.json .\deploy\config\model-sources.json }
+if (-not (Test-Path .\deploy\config\gateway.json)) { Copy-Item .\deploy\config\gateway.example.json .\deploy\config\gateway.json }
+```
+
+编辑 `deploy/deploy.env`，设置管理员密码、随机 `AGENT_SERVICE_TOKEN`、`BOT_GATEWAY_KEY`、`RAG_PG_PASSWORD`。管理员密码至少 12 字符。若要从其他机器访问，将 `PUBLIC_BIND_IP` 改为服务器监听地址；公网使用时在 Nginx 前配置 HTTPS/TLS。现有本机 `.env` 不参与此部署。
+
+```powershell
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml config --quiet
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml up -d --build
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml ps
+```
+
+默认访问 `http://127.0.0.1:8088/`。首次启动的来源目录和网关路由是空的，登录可用但尚不能创建可调用模型的 Bot。登录后通过 `GET /api/me` 获取用户 ID，把它写入 `deploy/config/model-sources.json` 的顶层键和 `deploy/config/gateway.json` 的 `ownerUserId`。配置结构参照 `spring-bot/model-sources.example.json` 与 `spring-gateway/gateway.example.json`。容器部署时来源目录的 `baseUrl` 改为 `http://spring-gateway:18200/v1`。供应商使用真实 HTTPS URL 和模型名，启用的供应商 API key 放在 `deploy/deploy.env`。两份 JSON 的模型名必须一致；服务按请求重新读取文件，修改后无需重建镜像。
+
+`bot_data` 保存账号库、加密会话库和首次生成的 32 字节主密钥；`gateway_data` 保存额度库；`rag_pg_data` 保存文档及向量；`model_cache` 保存本地 Embedding 模型。备份时必须同时保存 `bot_data` 和 `rag_pg_data`；丢失主密钥无法解密 Bot 数据。不要对已有数据卷执行 `down -v`。首次文档导入会下载约 220 MB 的本地 Embedding 模型。当前网关仅提供聊天补全路由；真实 DeepSeek 的纯聊天与 `calculate` 工具调用已验证，其他供应商需要各自验收。Docker 镜像构建阶段使用 `deploy/maven-settings.xml` 指向阿里云 Maven 镜像，以避开此环境中 Maven Central 对容器请求返回的 403。

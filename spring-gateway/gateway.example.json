@@ -1,0 +1,37 @@
+{
+  "keys": [
+    {
+      "id": "local-user-key",
+      "ownerUserId": "REPLACE_WITH_API_ME_ID",
+      "secretEnv": "BOT_GATEWAY_KEY",
+      "enabled": true,
+      "models": ["chat-default"],
+      "requestsPerMinute": 30,
+      "maxRequestsTotal": 1000
+    }
+  ],
+  "providers": [
+    {
+      "id": "primary",
+      "baseUrl": "https://replace-primary-provider.example/v1",
+      "apiKeyEnv": "PRIMARY_PROVIDER_API_KEY",
+      "enabled": false
+    },
+    {
+      "id": "backup",
+      "baseUrl": "https://replace-backup-provider.example/v1",
+      "apiKeyEnv": "BACKUP_PROVIDER_API_KEY",
+      "enabled": false
+    }
+  ],
+  "routes": [
+    {
+      "keyId": "local-user-key",
+      "model": "chat-default",
+      "candidates": [
+        {"provider": "primary", "upstreamModel": "primary-model-name"},
+        {"provider": "backup", "upstreamModel": "backup-model-name"}
+      ]
+    }
+  ]
+}
