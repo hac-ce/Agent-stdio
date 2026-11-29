@@ -2,6 +2,8 @@
 
 容器部署（Nginx + Docker Compose）见 [deploy/README.md](deploy/README.md)。
 
+GitHub Actions 会在 `main` 的推送和 Pull Request 上构建前端、运行 Python 测试、打包两个 Spring 服务，并执行模拟模型/供应商的集成测试和完整 pgvector 链路测试；Windows Job 还会验证 Tauri 安装包构建。推送 `v*` 标签会自动创建 GitHub Release 并附上 Windows 安装程序。该流水线负责验证和发布安装包，不会自动部署到服务器。
+
 可用于简历的项目经历与技术问题见 [docs/RESUME_PROJECT_ZH.md](docs/RESUME_PROJECT_ZH.md)。许可证见 [LICENSE](LICENSE)。
 
 这是一个面向多用户的 AI Bot 与知识库应用。Vue 提供登录、Bot、对话、文档和引用界面；Spring Boot 管理账号、Bot、会话和消息；Python LangGraph 执行聊天与工具；另一个 Spring Boot 服务负责多供应商网关路由。

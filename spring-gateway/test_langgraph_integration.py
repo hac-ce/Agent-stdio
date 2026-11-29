@@ -135,7 +135,8 @@ def main():
                 try:
                     wait_port(port, process)
                     os.environ["AGENT_SERVICE_TOKEN"] = "smoke-agent-token"
-                    turn = {"botId": "bot-1", "conversationId": "conversation-1", "model": "smoke-model",
+                    turn = {"userId": "11111111-1111-4111-8111-111111111111",
+                            "botId": "bot-1", "conversationId": "conversation-1", "model": "smoke-model",
                             "system": "Answer clearly", "messages": [{"role": "user", "content": "What is 2 * 3?"}],
                             "tools": ["calculate"], "gateway": {
                                 "baseUrl": f"http://127.0.0.1:{port}/v1", "apiKey": "smoke-gateway-key"}}

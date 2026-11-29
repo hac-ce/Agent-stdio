@@ -136,7 +136,7 @@ def main():
                 assert bot.status_code == 201, bot.text
                 bot_id = bot.json()["id"]
                 conversation = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
-                                           json={"title": "Smoke"})
+                                           json={"title": "新对话"})
                 assert conversation.status_code == 201, conversation.text
                 conv_id = conversation.json()["id"]
                 base = f"/api/bot-data/bots/{bot_id}/conversations/{conv_id}"
@@ -269,7 +269,7 @@ def main():
                     time.sleep(0.1)
                 assert invalid_turn["status"] == "error", invalid_turn
                 assert not any(message["content"] == "Unsupported [来源9]." for message in client.get(base + "/messages").json())
-                assert client.delete(f"/api/bot-data/bots/{bot_id}", headers=headers).status_code == 200
+                assert client.delete(f"/api/bot-data/bots/{bot_id}", headers=headers).status_code == 204
                 after_bot_delete = subprocess.check_output([docker, "exec", container, "psql", "-U", "bot_rag",
                     "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_documents"], text=True).strip()
                 assert after_bot_delete == "0", after_bot_delete
