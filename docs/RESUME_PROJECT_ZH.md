@@ -8,7 +8,7 @@
 
 - **Bot 与会话业务：**基于 Spring Boot 实现 Bot 创建与配置、会话、消息、回合状态和历史记录；把用户问题、Bot 系统提示词、上下文及工具配置组织为模型请求。提供 SSE 会话事件，前端展示回答和检索来源，后端记录工具调用结果。
 - **身份与数据隔离：**使用 Spring Security 实现表单登录、BCrypt 密码校验、Session Cookie 和 CSRF 防护；按稳定用户 ID 校验 Bot 与会话归属，为不同用户维护独立的加密 SQLite Bot 数据库。Spring 调用 Agent 使用独立服务令牌，网关 key 和供应商 API key 仅在服务端使用。
-- **Agent 与模型调用：**使用 LangGraph 构建模型节点和工具节点，完成模型发起工具调用、执行 `calculate` / `current_time`、将工具结果送回模型的循环；区分纯聊天与 Agent 模式。Spring 网关按网关 key 校验可用模型、限速和累计请求额度，映射到供应商 API key，并按候选供应商顺序处理可重试错误和故障切换。
+- **Agent 与模型调用：**使用 LangGraph 构建模型节点和工具节点，完成模型发起工具调用、执行计算、时区时间、单位换算、日期间隔和网页搜索，再将结果送回模型的循环；区分纯聊天与 Agent 模式。Spring 网关按网关 key 校验可用模型、限速和累计请求额度，映射到供应商 API key，并按候选供应商顺序处理可重试错误和故障切换。
 - **文档问答：**支持 TXT、Markdown、CSV、JSON、PDF、DOCX 导入；使用文档解析、LangChain Text Splitters、FastEmbed 和 pgvector 完成切块、向量化、按用户及 Bot 隔离的余弦检索。为每轮回答保存来源标签和片段位置，校验引用编号；文档替换采用单个 PostgreSQL 事务和新文档 ID，避免旧引用指向替换后的内容。
 - **部署与验证：**使用 Docker Compose 编排 Vue/Nginx、Spring Bot、LangGraph、Spring 网关和 pgvector；处理容器间 `127.0.0.1` 无法互访、Nginx 登录重定向丢失端口、SSE 代理缓冲，以及容器构建访问 Maven Central 返回 403 等问题。模拟双供应商完整链路覆盖故障切换、RAG、引用和跨用户隔离；真实 DeepSeek 请求验证纯聊天与计算工具调用。
 

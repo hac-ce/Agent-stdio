@@ -11,6 +11,8 @@ import java.util.function.Function;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -20,17 +22,19 @@ public class ModelSourceService {
     private final ObjectMapper json;
     private final Path registry;
     private final Function<String, String> secrets;
+    private final RestClient http;
 
     @Autowired
     public ModelSourceService(ObjectMapper json,
-            @Value("${bot.sources.registry-file:}") String registryFile) {
-        this(json, registryFile, System::getenv);
+            @Value("${bot.sources.registry-file:}") String registryFile, RestClient.Builder builder) {
+        this(json, registryFile, System::getenv, builder.build());
     }
 
-    ModelSourceService(ObjectMapper json, String registryFile, Function<String, String> secrets) {
+    ModelSourceService(ObjectMapper json, String registryFile, Function<String, String> secrets, RestClient http) {
         this.json = json;
         this.registry = registryFile.isBlank() ? null : Path.of(registryFile).toAbsolutePath().normalize();
         this.secrets = secrets;
+        this.http = http;
     }
 
     public boolean enabled() { return registry != null; }
@@ -62,6 +66,17 @@ public class ModelSourceService {
             return new Route(baseUrl, apiKey);
         }
         throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Model source unavailable for user");
+    }
+
+    public ModelBalance balance(String userId, String sourceId, String model) {
+        Route route = resolve(userId, sourceId, model);
+        try {
+            return http.get().uri(route.baseUrl() + "/balance?model={model}", model)
+                    .headers(headers -> headers.setBearerAuth(route.apiKey()))
+                    .retrieve().body(ModelBalance.class);
+        } catch (RestClientException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Model provider balance query failed");
+        }
     }
 
     private JsonNode entries(String userId) {
@@ -114,4 +129,6 @@ public class ModelSourceService {
 
     public record Source(String id, List<String> models) {}
     public record Route(String baseUrl, String apiKey) {}
+    public record ModelBalance(boolean isAvailable, List<BalanceInfo> balances, String message) {}
+    public record BalanceInfo(String currency, String totalBalance, String grantedBalance, String toppedUpBalance) {}
 }

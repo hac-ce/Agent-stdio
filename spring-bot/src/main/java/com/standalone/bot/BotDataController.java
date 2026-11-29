@@ -52,10 +52,11 @@ public class BotDataController {
     }
 
     @DeleteMapping("/bots/{botId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deleteBot(Authentication auth, @PathVariable String botId) {
         String user = data.ownerId(auth, botId, null);
-        knowledge.removeBot(user, botId);
         data.deleteBot(auth, botId);
+        knowledge.removeBot(user, botId);
     }
 
     @GetMapping("/bots/{botId}/conversations")
@@ -70,6 +71,13 @@ public class BotDataController {
         return data.createConversation(auth, botId, input);
     }
 
+    @DeleteMapping("/bots/{botId}/conversations/{conversationId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteConversation(Authentication auth, @PathVariable String botId,
+                                   @PathVariable String conversationId) {
+        data.deleteConversation(auth, botId, conversationId);
+    }
+
     @GetMapping("/bots/{botId}/conversations/{conversationId}/messages")
     public List<BotDataService.Message> messages(Authentication auth, @PathVariable String botId,
                                                   @PathVariable String conversationId) {
@@ -79,6 +87,9 @@ public class BotDataController {
     @PostMapping("/bots/{botId}/conversations/{conversationId}/chat")
     public ResponseEntity<BotDataService.ChatTurn> chat(Authentication auth, @PathVariable String botId,
             @PathVariable String conversationId, @RequestBody ChatInput input) {
+        if (!executor.enabled())
+            throw new org.springframework.web.server.ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE, "Agent service is not configured");
         String owner = data.ownerId(auth, botId, conversationId);
         BotDataService.ChatReceipt receipt = data.submitChat(auth, botId, conversationId,
                 input == null ? null : input.text(), input == null ? null : input.requestId());

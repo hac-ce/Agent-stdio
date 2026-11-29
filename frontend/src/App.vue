@@ -1,71 +1,487 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { api, login, type Bot, type Conversation, type KnowledgeDocument, type Message, type ModelSource, type Source, type User } from './api'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import DOMPurify from 'dompurify'
+import { marked } from 'marked'
+import {
+  Activity, ArrowDown, BookOpen, Bot as BotIcon, Check, CircleHelp, FolderOpen,
+  Clock3, FileText, Globe2, Hash, LogOut, Menu, MessageSquare,
+  Plus, RefreshCw, Search, Send, Settings2, ShieldCheck, Sparkles, X, Zap,
+} from '@lucide/vue'
+import { api, apiUrl, login, type Bot, type Conversation, type KnowledgeDocument, type Message,
+  type ModelBalance, type ModelSource, type Source, type ToolCall, type User } from './api'
 
-const user=ref<User|null>(null), username=ref(''), password=ref(''), error=ref(''), busy=ref(false)
-const bots=ref<Bot[]>([]), selectedBot=ref(''), conversations=ref<Conversation[]>([]), selectedConversation=ref('')
-const messages=ref<Message[]>([]), documents=ref<KnowledgeDocument[]>([]), sources=ref<Source[]>([]), modelSources=ref<ModelSource[]>([])
-const botName=ref(''), botModel=ref(''), botSource=ref('account_pool'), botMode=ref<'chat'|'agent'>('chat'), question=ref(''), progress=ref('')
-const preview=ref(''), previewTitle=ref('')
-let events: EventSource|null=null
-function showError(value: unknown) { error.value=value instanceof Error?value.message:String(value) }
-async function reloadBots() { bots.value=await api.bots(); if(!bots.value.some(item=>item.id===selectedBot.value)) selectedBot.value=bots.value[0]?.id||'' }
-async function reloadMessages() { if(selectedBot.value&&selectedConversation.value) messages.value=await api.messages(selectedBot.value,selectedConversation.value) }
-async function loadSession() {
-  user.value=await api.me()
-  modelSources.value=await api.sources()
-  botModel.value=modelSources.value[0]?.models[0]||''
-  botSource.value=modelSources.value[0]?.id||'account_pool'
-  await reloadBots()
+const toolOptions = [
+  { id: 'calculate', label: '精确计算', description: '执行十进制四则运算。', icon: Hash },
+  { id: 'current_time', label: '时区时间', description: '查询 IANA 时区的当前日期与时间。', icon: Clock3 },
+  { id: 'convert_units', label: '单位换算', description: '长度、质量、体积、速度、数据和温度。', icon: Activity },
+  { id: 'date_difference', label: '日期计算', description: '计算两个日期之间的日历天数。', icon: Clock3 },
+  { id: 'web_search', label: '网页搜索', description: '从 Tavily 搜索网页并获取标题、链接和摘要。', icon: Globe2, needsKey: true },
+  { id: 'workspace_file', label: '工作区文件', description: '列目录、读写 UTF-8 文件和创建目录。', icon: FolderOpen },
+] as const
+
+const user = ref<User | null>(null)
+const username = ref('')
+const password = ref('')
+const error = ref('')
+const busy = ref(false)
+const bots = ref<Bot[]>([])
+const selectedBot = ref('')
+const conversations = ref<Conversation[]>([])
+const selectedConversation = ref('')
+const messages = ref<Message[]>([])
+const documents = ref<KnowledgeDocument[]>([])
+const sources = ref<Source[]>([])
+const toolCalls = ref<ToolCall[]>([])
+const modelSources = ref<ModelSource[]>([])
+const modelBalance = ref<ModelBalance | null>(null)
+const balanceLoading = ref(false)
+const botSearch = ref('')
+const conversationSearch = ref('')
+const question = ref('')
+const progress = ref('')
+const preview = ref('')
+const previewTitle = ref('')
+const inspectorTab = ref<'knowledge' | 'settings'>('knowledge')
+const createOpen = ref(false)
+const navOpen = ref(false)
+const inspectorOpen = ref(false)
+const messagesElement = ref<HTMLElement | null>(null)
+const draft = reactive({
+  name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent', tools: [] as string[],
+})
+let events: EventSource | null = null
+
+const currentBot = computed(() => bots.value.find(bot => bot.id === selectedBot.value) || null)
+const visibleBots = computed(() => bots.value.filter(bot => bot.name.toLowerCase().includes(botSearch.value.trim().toLowerCase())))
+const visibleConversations = computed(() => conversations.value.filter(conversation =>
+  conversation.title.toLowerCase().includes(conversationSearch.value.trim().toLowerCase())))
+const modelOptions = computed(() => modelSources.value.find(source => source.id === draft.modelSource)?.models || [])
+
+function setError(value: unknown) { error.value = value instanceof Error ? value.message : String(value) }
+function scrollToBottom() { void nextTick(() => messagesElement.value?.scrollTo({ top: messagesElement.value.scrollHeight, behavior: 'smooth' })) }
+function renderMarkdown(content: string) { return DOMPurify.sanitize(marked.parse(content) as string) }
+function toolLabel(name: string) { return toolOptions.find(tool => tool.id === name)?.label || name }
+
+async function reloadBots() {
+  bots.value = await api.bots()
+  if (!bots.value.some(bot => bot.id === selectedBot.value)) selectedBot.value = bots.value[0]?.id || ''
+  if (selectedBot.value) syncDraft(currentBot.value)
 }
-async function signIn() { busy.value=true;error.value='';try { await login(username.value,password.value); password.value='';await loadSession() }catch(e){showError(e)}finally{busy.value=false} }
-async function createBot() { if(!botName.value.trim())return;busy.value=true;error.value='';try {
-  const bot=await api.createBot({name:botName.value.trim(),systemPrompt:'请准确回答，并标注使用的文档来源。',defaultModel:botModel.value,modelSource:botSource.value,mode:botMode.value,tools:botMode.value==='agent'?['calculate','current_time']:[]})
-  botName.value='';await reloadBots();selectedBot.value=bot.id
-}catch(e){showError(e)}finally{busy.value=false} }
-async function createConversation() { if(!selectedBot.value)return;busy.value=true;try { const item=await api.createConversation(selectedBot.value);await loadConversations();selectedConversation.value=item.id }catch(e){showError(e)}finally{busy.value=false} }
-async function loadConversations() { if(!selectedBot.value){conversations.value=[];selectedConversation.value='';return}; conversations.value=await api.conversations(selectedBot.value);if(!conversations.value.some(item=>item.id===selectedConversation.value))selectedConversation.value=conversations.value[0]?.id||'' }
-async function loadDocuments() { documents.value=selectedBot.value?await api.documents(selectedBot.value):[] }
-async function upload(event: Event) { const input=event.target as HTMLInputElement;const file=input.files?.[0];if(!file||!selectedBot.value)return;busy.value=true;error.value='';progress.value='正在解析文档并建立索引…';try{await api.upload(selectedBot.value,file);await loadDocuments();progress.value='导入完成'}catch(e){showError(e);progress.value=''}finally{busy.value=false;input.value=''} }
-async function replaceUpload(event: Event, id: string) { const input=event.target as HTMLInputElement;const file=input.files?.[0];if(!file||!selectedBot.value)return;busy.value=true;error.value='';progress.value='正在替换文档索引…';try{await api.replaceDocument(selectedBot.value,id,file);await loadDocuments();progress.value='替换完成'}catch(e){showError(e);progress.value=''}finally{busy.value=false;input.value=''} }
-async function removeDocument(id:string) { busy.value=true;try{await api.removeDocument(selectedBot.value,id);await loadDocuments()}catch(e){showError(e)}finally{busy.value=false} }
-async function showChunk(source:Source) {try{const chunk=await api.chunk(selectedBot.value,source.documentId,source.ordinal);previewTitle.value=`${source.name} · 片段 ${source.ordinal}`;preview.value=chunk.text}catch(e){showError(e)} }
-async function send() { const text=question.value.trim();if(!text||!selectedBot.value||!selectedConversation.value)return;busy.value=true;error.value='';progress.value='等待 Agent 回答…';sources.value=[];question.value='';try{
-  const turn=await api.chat(selectedBot.value,selectedConversation.value,text);await reloadMessages()
-  for(let i=0;i<300;i++){
-    await new Promise(resolve=>setTimeout(resolve,500))
-    const state=await api.turn(selectedBot.value,selectedConversation.value,turn.id)
-    if(state.status==='done'||state.status==='error'){
-      await reloadMessages();sources.value=await api.turnSources(selectedBot.value,selectedConversation.value,turn.id)
-      if(state.status==='error')throw new Error(state.error||'Agent 回答失败')
-      progress.value='';return
+
+function syncDraft(bot: Bot | null) {
+  Object.assign(draft, bot ? {
+    name: bot.name, systemPrompt: bot.systemPrompt, defaultModel: bot.defaultModel,
+    modelSource: bot.modelSource, mode: bot.mode, tools: [...bot.tools],
+  } : {
+    name: '', systemPrompt: '请准确回答；使用知识库时标注来源。',
+    defaultModel: modelSources.value[0]?.models[0] || '', modelSource: modelSources.value[0]?.id || 'account_pool',
+    mode: 'chat', tools: [],
+  })
+}
+
+async function loadSession() {
+  user.value = await api.me()
+  modelSources.value = await api.sources()
+  await reloadBots()
+  await loadModelBalance()
+}
+
+async function loadModelBalance(bot = currentBot.value) {
+  if (!bot) { modelBalance.value = null; return }
+  balanceLoading.value = true
+  try { modelBalance.value = await api.balance(bot.modelSource, bot.defaultModel) }
+  catch { modelBalance.value = { isAvailable: false, balances: [], message: '暂不可用' } }
+  finally { balanceLoading.value = false }
+}
+
+async function signIn() {
+  busy.value = true; error.value = ''
+  try { await login(username.value, password.value); password.value = ''; await loadSession() }
+  catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function signOut() {
+  busy.value = true
+  try { await api.logout(); user.value = null; bots.value = []; selectedBot.value = ''; selectedConversation.value = '' }
+  catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+function startCreateBot() {
+  syncDraft(null); createOpen.value = true; navOpen.value = false
+}
+
+async function createBot() {
+  if (!draft.name.trim() || !draft.defaultModel) return
+  busy.value = true; error.value = ''
+  try {
+    const bot = await api.createBot({ ...draft, name: draft.name.trim(), systemPrompt: draft.systemPrompt,
+      tools: draft.mode === 'agent' ? draft.tools : [] })
+    createOpen.value = false
+    await reloadBots()
+    selectedBot.value = bot.id
+    inspectorTab.value = 'settings'
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function removeBot(bot: Bot) {
+  if (busy.value || !window.confirm(`删除 Bot「${bot.name}」及其会话和知识库？此操作无法撤销。`)) return
+  busy.value = true; error.value = ''
+  try {
+    await api.deleteBot(bot.id)
+    if (selectedBot.value === bot.id) {
+      selectedBot.value = ''
+      selectedConversation.value = ''
+      conversations.value = []; messages.value = []; documents.value = []
     }
+    await reloadBots()
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function saveBot() {
+  if (!selectedBot.value || !draft.name.trim() || !draft.defaultModel) return
+  busy.value = true; error.value = ''
+  try {
+    const updated = await api.updateBot(selectedBot.value, { ...draft, name: draft.name.trim(),
+      tools: draft.mode === 'agent' ? draft.tools : [] })
+    bots.value = bots.value.map(bot => bot.id === updated.id ? updated : bot)
+    syncDraft(updated)
+    await loadModelBalance(updated)
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function loadConversations(botId = selectedBot.value) {
+  if (!botId) { conversations.value = []; selectedConversation.value = ''; return }
+  const result = await api.conversations(botId)
+  if (selectedBot.value !== botId) return
+  conversations.value = result
+  if (!conversations.value.some(item => item.id === selectedConversation.value))
+    selectedConversation.value = conversations.value[0]?.id || ''
+}
+
+async function loadDocuments(botId = selectedBot.value) {
+  if (!botId) { documents.value = []; return }
+  const result = await api.documents(botId)
+  if (selectedBot.value === botId) documents.value = result
+}
+
+async function createConversation() {
+  if (!selectedBot.value || busy.value) return
+  const botId = selectedBot.value
+  busy.value = true; error.value = ''
+  try {
+    const conversation = await api.createConversation(botId)
+    await loadConversations(botId)
+    if (selectedBot.value !== botId) return
+    selectedConversation.value = conversation.id
+    navOpen.value = false
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function removeConversation(conversation: Conversation) {
+  const botId = selectedBot.value
+  if (!botId || busy.value || !window.confirm(`删除会话「${conversation.title || '新对话'}」及其中的消息？此操作无法撤销。`)) return
+  busy.value = true; error.value = ''
+  try {
+    await api.deleteConversation(botId, conversation.id)
+    if (selectedConversation.value === conversation.id) {
+      events?.close(); events = null
+      selectedConversation.value = ''
+      messages.value = []; sources.value = []; toolCalls.value = []; progress.value = ''
+    }
+    await loadConversations(botId)
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function upload(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || !selectedBot.value) return
+  busy.value = true; error.value = ''; progress.value = '正在解析并建立索引…'
+  try { await api.upload(selectedBot.value, file); await loadDocuments(); progress.value = '导入完成' }
+  catch (cause) { setError(cause); progress.value = '' }
+  finally { busy.value = false; input.value = '' }
+}
+
+async function replaceUpload(event: Event, documentId: string) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || !selectedBot.value) return
+  busy.value = true; error.value = ''; progress.value = '正在替换文档索引…'
+  try { await api.replaceDocument(selectedBot.value, documentId, file); await loadDocuments(); progress.value = '替换完成' }
+  catch (cause) { setError(cause); progress.value = '' }
+  finally { busy.value = false; input.value = '' }
+}
+
+async function removeDocument(documentId: string) {
+  if (!selectedBot.value || busy.value || !window.confirm('删除这份文档及其检索片段？')) return
+  busy.value = true
+  try { await api.removeDocument(selectedBot.value, documentId); await loadDocuments() }
+  catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function showChunk(source: Source) {
+  try {
+    const chunk = await api.chunk(selectedBot.value, source.documentId, source.ordinal)
+    previewTitle.value = `${source.name} · 片段 ${source.ordinal}`
+    preview.value = chunk.text
+  } catch (cause) { setError(cause) }
+}
+
+async function send() {
+  const text = question.value.trim()
+  if (!text || !selectedBot.value || !selectedConversation.value || busy.value) return
+  const botId = selectedBot.value
+  const conversationId = selectedConversation.value
+  busy.value = true; error.value = ''; progress.value = '正在等待模型…'; sources.value = []; toolCalls.value = []
+  question.value = ''
+  try {
+    const turn = await api.chat(botId, conversationId, text)
+    await reloadMessages(botId, conversationId)
+    for (let attempt = 0; attempt < 300; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const state = await api.turn(botId, conversationId, turn.id)
+      if (state.status === 'done' || state.status === 'error') {
+        await reloadMessages(botId, conversationId)
+        const [turnSources, calls] = await Promise.all([
+          api.turnSources(botId, conversationId, turn.id),
+          api.toolCalls(botId, conversationId, turn.id),
+        ])
+        const stillSelected = selectedBot.value === botId && selectedConversation.value === conversationId
+        if (stillSelected) { sources.value = turnSources; toolCalls.value = calls }
+        if (state.status === 'error') throw new Error(state.error || 'Agent 回答失败')
+        if (stillSelected) { progress.value = ''; scrollToBottom() }
+        return
+      }
+    }
+    throw new Error('等待回答超时；稍后刷新会话查看结果')
+  } catch (cause) {
+    setError(cause)
+    if (selectedBot.value === botId && selectedConversation.value === conversationId) progress.value = ''
   }
-  throw new Error('等待回答超时；可稍后刷新消息')
-}catch(e){showError(e);progress.value=''}finally{busy.value=false} }
-watch(selectedBot,async()=>{error.value='';try{await Promise.all([loadConversations(),loadDocuments()])}catch(e){showError(e)}})
-watch(botSource,source=>{botModel.value=modelSources.value.find(item=>item.id===source)?.models[0]||''})
-watch(selectedConversation,async()=>{events?.close();events=null;messages.value=[];sources.value=[];if(!selectedBot.value||!selectedConversation.value)return;try{await reloadMessages()}catch(e){showError(e)};events=new EventSource(`/api/bot-data/bots/${encodeURIComponent(selectedBot.value)}/conversations/${encodeURIComponent(selectedConversation.value)}/events`);events.addEventListener('history',()=>{void reloadMessages().catch(showError)})})
-onMounted(()=>{void loadSession().catch(e=>{if(user.value)showError(e)})})
-onBeforeUnmount(()=>events?.close())
+  finally { busy.value = false }
+}
+
+function onComposerKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
+}
+
+function suggestedPrompt(value: string) {
+  question.value = value
+  if (!selectedConversation.value) void createConversation()
+}
+
+watch(selectedBot, async botId => {
+  error.value = ''; progress.value = ''; toolCalls.value = []; sources.value = []; conversationSearch.value = ''
+  syncDraft(currentBot.value)
+  void loadModelBalance(currentBot.value)
+  try { await Promise.all([loadConversations(botId), loadDocuments(botId)]) }
+  catch (cause) { setError(cause) }
+})
+
+watch(() => draft.modelSource, source => {
+  const models = modelSources.value.find(item => item.id === source)?.models || []
+  if (!models.includes(draft.defaultModel)) draft.defaultModel = models[0] || ''
+})
+
+watch(selectedConversation, async conversationId => {
+  events?.close(); events = null; messages.value = []; progress.value = ''; sources.value = []; toolCalls.value = []
+  const botId = selectedBot.value
+  if (!botId || !conversationId) return
+  try { await reloadMessages(botId, conversationId) } catch (cause) { setError(cause) }
+  if (selectedBot.value !== botId || selectedConversation.value !== conversationId) return
+  events = new EventSource(apiUrl(`/api/bot-data/bots/${encodeURIComponent(botId)}/conversations/${encodeURIComponent(conversationId)}/events`), { withCredentials: true })
+  events.addEventListener('history', () => {
+    void Promise.all([reloadMessages(botId, conversationId), loadConversations(botId)]).then(scrollToBottom).catch(setError)
+  })
+})
+
+async function reloadMessages(botId = selectedBot.value, conversationId = selectedConversation.value) {
+  if (!botId || !conversationId) return
+  const result = await api.messages(botId, conversationId)
+  if (selectedBot.value === botId && selectedConversation.value === conversationId) {
+    messages.value = result
+    scrollToBottom()
+  }
+}
+
+onMounted(() => { void loadSession().catch(cause => { if (user.value) setError(cause) }) })
+onBeforeUnmount(() => events?.close())
 </script>
 
 <template>
-  <main v-if="!user" class="login-card">
-    <h1>Spring LangGraph Bot</h1><p>登录后管理自己的 Bot、文档与对话。</p>
-    <form @submit.prevent="signIn"><label>用户名<input v-model="username" autocomplete="username" required></label><label>密码<input v-model="password" type="password" autocomplete="current-password" required></label><button :disabled="busy">登录</button></form>
-    <p v-if="error" class="error">{{ error }}</p>
+  <main v-if="!user" class="login-screen">
+    <section class="login-brand">
+      <div class="brand-mark"><BotIcon :size="23" /></div>
+      <div><strong>Bot Studio</strong></div>
+      <div class="login-orbit"><div class="orbit-core"><Sparkles :size="30" /></div><span class="orbit-line orbit-line-a"></span><span class="orbit-line orbit-line-b"></span></div>
+    </section>
+    <form class="login-panel" @submit.prevent="signIn">
+      <h1>登录工作区</h1>
+      <label>用户名<input v-model="username" autocomplete="username" placeholder="输入用户名" required></label>
+      <label>密码<input v-model="password" type="password" autocomplete="current-password" placeholder="输入密码" required></label>
+      <button class="primary-button login-submit" :disabled="busy"><span>{{ busy ? '正在登录…' : '登录' }}</span><ArrowDown v-if="!busy" :size="16" class="rotate-45" /></button>
+      <p v-if="error" class="inline-error">{{ error }}</p>
+    </form>
   </main>
-  <div v-else class="shell">
-    <header><div><strong>Spring LangGraph Bot</strong><small>Spring · LangGraph · RAG</small></div><span>{{ user.username }} · {{ user.role }}</span></header>
-    <aside class="sidebar">
-      <h2>我的 Bot</h2><button v-for="bot in bots" :key="bot.id" class="item" :class="{active:selectedBot===bot.id}" @click="selectedBot=bot.id">{{ bot.name }}<small>{{ bot.mode }} · {{ bot.defaultModel }}</small></button>
-      <details><summary>新建 Bot</summary><form @submit.prevent="createBot"><input v-model="botName" placeholder="Bot 名称" required><select v-model="botSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select><select v-model="botModel"><option v-for="model in modelSources.find(s=>s.id===botSource)?.models||[]" :key="model" :value="model">{{ model }}</option></select><select v-model="botMode"><option value="chat">纯聊天</option><option value="agent">Agent（工具）</option></select><button :disabled="busy||!botModel">创建</button></form></details>
-      <h2>会话</h2><button @click="createConversation" :disabled="!selectedBot||busy">＋ 新对话</button><button v-for="conv in conversations" :key="conv.id" class="item" :class="{active:selectedConversation===conv.id}" @click="selectedConversation=conv.id">{{ conv.title }}</button>
+
+  <div v-else class="workspace">
+    <header class="topbar">
+      <button class="icon-button mobile-only" aria-label="打开导航" title="打开导航" @click="navOpen = true"><Menu :size="18" /></button>
+      <div class="topbar-brand"><div class="brand-mark small"><BotIcon :size="17" /></div><strong>Bot Studio</strong></div>
+      <div class="topbar-right">
+        <div class="user-menu"><span class="avatar">{{ user.username.slice(0, 1).toUpperCase() }}</span><span class="username">{{ user.username }}</span><span class="role-label">{{ user.role }}</span></div>
+        <button class="icon-button" title="退出登录" aria-label="退出登录" :disabled="busy" @click="signOut"><LogOut :size="17" /></button>
+      </div>
+    </header>
+
+    <aside class="sidebar" :class="{ 'drawer-open': navOpen }">
+      <div class="sidebar-mobile-head"><strong>工作区</strong><button class="icon-button" aria-label="关闭导航" @click="navOpen = false"><X :size="18" /></button></div>
+      <div class="sidebar-section-head"><span>我的 Bots</span><span class="count">{{ bots.length }}</span></div>
+      <button class="new-bot-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button>
+      <label class="search-field"><Search :size="15" /><input v-model="botSearch" placeholder="搜索 Bot"></label>
+      <div class="bot-list">
+        <div v-for="bot in visibleBots" :key="bot.id" class="sidebar-row">
+          <button class="bot-entry" :class="{ active: selectedBot === bot.id }" @click="selectedBot = bot.id; navOpen = false">
+            <span class="bot-avatar" :class="bot.mode"><BotIcon :size="17" /></span>
+            <span class="bot-entry-copy"><strong>{{ bot.name }}</strong><small>{{ bot.mode === 'agent' ? 'Agent' : '聊天' }}<span>·</span>{{ bot.defaultModel }}</small></span>
+            <span class="active-dot" v-if="selectedBot === bot.id"></span>
+          </button>
+          <button class="sidebar-delete" type="button" :disabled="busy" :aria-label="`删除 ${bot.name}`" title="删除 Bot" @click="removeBot(bot)"><X :size="14" /></button>
+        </div>
+        <div v-if="!visibleBots.length" class="list-empty">{{ bots.length ? '没有匹配的 Bot' : '还没有 Bot' }}</div>
+      </div>
+      <div class="sidebar-rule"></div>
+      <div class="sidebar-section-head conversation-heading"><span>最近会话</span><button class="small-icon-button" :disabled="!selectedBot || busy" aria-label="新建会话" title="新建会话" @click="createConversation"><Plus :size="16" /></button></div>
+      <label class="search-field conversation-search"><Search :size="15" /><input v-model="conversationSearch" placeholder="搜索会话"></label>
+      <div class="conversation-list">
+        <div v-for="conversation in visibleConversations" :key="conversation.id" class="sidebar-row">
+          <button class="conversation-entry" :class="{ active: selectedConversation === conversation.id }" @click="selectedConversation = conversation.id; navOpen = false">
+            <MessageSquare :size="15" /><span>{{ conversation.title || '新对话' }}</span>
+          </button>
+          <button class="sidebar-delete" type="button" :disabled="busy" :aria-label="`删除会话 ${conversation.title || '新对话'}`" title="删除会话" @click="removeConversation(conversation)"><X :size="14" /></button>
+        </div>
+        <div v-if="selectedBot && !visibleConversations.length" class="list-empty">暂无会话</div>
+        <div v-if="!selectedBot" class="list-empty">先选择一个 Bot</div>
+      </div>
     </aside>
-    <section class="chat"><div v-if="!selectedConversation" class="empty">选择或新建 Bot 和会话开始聊天</div><template v-else><div class="messages"><article v-for="message in messages" :key="message.id" :class="message.role"><small>{{ message.role==='user'?'你':'Bot' }}</small><p>{{ message.content }}</p></article><div v-if="progress" class="progress">{{ progress }}</div></div><div v-if="sources.length" class="sources"><strong>本轮检索来源</strong><button v-for="source in sources" :key="source.label" @click="showChunk(source)">[{{ source.label }}] {{ source.name }} · 片段 {{ source.ordinal }} · {{ source.score.toFixed(2) }}</button></div><form class="composer" @submit.prevent="send"><textarea v-model="question" placeholder="输入问题；文档内容会在发送时检索" @keydown.ctrl.enter.prevent="send"></textarea><button :disabled="busy||!question.trim()">发送</button></form></template></section>
-    <aside class="documents"><h2>知识库</h2><p>上传到当前 Bot；支持 TXT、MD、CSV、JSON、PDF、DOCX。</p><label class="upload">导入文档<input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="!selectedBot||busy" @change="upload"></label><article v-for="doc in documents" :key="doc.id"><strong>{{ doc.name }}</strong><small>{{ doc.chunks }} 个片段 · {{ doc.embeddingModel }}</small><label class="replace-upload" :class="{disabled:busy}">重新上传替换<input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="busy" @change="replaceUpload($event,doc.id)"></label><button @click="removeDocument(doc.id)" :disabled="busy">删除</button></article><p v-if="!documents.length">当前 Bot 尚无文档。</p></aside>
-    <p v-if="error" class="banner error">{{ error }}</p>
-    <div v-if="preview" class="overlay" @click.self="preview=''" role="dialog" aria-modal="true"><div class="preview"><header><strong>{{ previewTitle }}</strong><button @click="preview=''">关闭</button></header><pre>{{ preview }}</pre></div></div>
+
+    <main class="chat-area">
+      <div class="chat-header">
+        <div class="chat-title-wrap">
+          <div class="chat-bot-mark"><BotIcon :size="19" /></div>
+          <div class="chat-title-copy"><strong>{{ currentBot?.name || '选择一个 Bot' }}</strong><small v-if="currentBot">{{ currentBot.defaultModel }}</small></div>
+          <span v-if="currentBot" class="mode-badge" :class="currentBot.mode">{{ currentBot.mode === 'agent' ? 'Agent' : '纯聊天' }}</span>
+          <span v-if="currentBot && modelBalance?.isAvailable && modelBalance.balances.length" class="balance-chip" :title="'DeepSeek 账户余额'">{{ modelBalance.balances.map(item => `${item.totalBalance} ${item.currency}`).join(' · ') }}</span>
+          <span v-else-if="currentBot && balanceLoading" class="balance-chip muted">读取余额…</span>
+          <span v-else-if="currentBot && modelBalance && !modelBalance.isAvailable" class="balance-chip muted" :title="modelBalance.message || ''">余额查询不可用</span>
+        </div>
+        <div class="chat-header-actions">
+          <button v-if="currentBot" class="header-action" @click="inspectorTab = 'settings'; inspectorOpen = true"><Settings2 :size="16" /><span>配置</span></button>
+          <button class="icon-button mobile-only" title="打开详情" aria-label="打开详情" @click="inspectorOpen = true"><BookOpen :size="17" /></button>
+        </div>
+      </div>
+
+      <template v-if="selectedConversation">
+        <div ref="messagesElement" class="messages-scroll">
+          <div v-if="!messages.length && !busy" class="welcome-state">
+            <div class="welcome-icon"><Sparkles :size="24" /></div>
+            <h1>{{ currentBot?.name || '开始一段新对话' }}</h1>
+            <div class="suggestion-list">
+              <button @click="suggestedPrompt('总结一下当前知识库中的重点')"><BookOpen :size="16" /><span><strong>总结知识库</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
+              <button @click="suggestedPrompt('帮我把 18 摄氏度换算成华氏度')"><Activity :size="16" /><span><strong>单位换算</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
+              <button @click="suggestedPrompt('搜索 LangGraph 最近的稳定版本和发布说明')"><Globe2 :size="16" /><span><strong>网页搜索</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
+            </div>
+          </div>
+          <div v-else class="message-list">
+            <article v-for="(message, index) in messages" :key="message.id" class="message-row" :class="message.role">
+              <div v-if="message.role !== 'user'" class="message-avatar"><BotIcon :size="16" /></div>
+              <div class="message-content-wrap">
+                <div class="message-meta"><strong>{{ message.role === 'user' ? '你' : currentBot?.name || 'Bot' }}</strong><span v-if="message.role !== 'user' && index === messages.length - 1" class="answer-label"><Check :size="12" /> 回答</span></div>
+                <div v-if="message.role === 'user'" class="message-bubble user-bubble"><p>{{ message.content }}</p></div>
+                <div v-else class="assistant-content markdown-content" v-html="renderMarkdown(message.content)"></div>
+              </div>
+              <div v-if="message.role === 'user'" class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
+            </article>
+            <div v-if="progress" class="thinking-row"><span class="thinking-dots"><i></i><i></i><i></i></span><span>{{ progress }}</span></div>
+            <section v-if="toolCalls.length" class="activity-log">
+              <div class="activity-heading"><Activity :size="14" /><strong>Agent 执行</strong><span>{{ toolCalls.length }} 项操作</span></div>
+              <div v-for="call in toolCalls" :key="call.id" class="activity-item"><span class="activity-check" :class="{ failed: !call.ok }"><Check v-if="call.ok" :size="12" /><X v-else :size="12" /></span><span>{{ toolLabel(call.name) }}</span><small>{{ call.ok ? '已完成' : '失败' }}</small></div>
+            </section>
+            <section v-if="sources.length" class="source-panel">
+              <div class="source-heading"><BookOpen :size="14" /><strong>知识来源</strong><span>{{ sources.length }}</span></div>
+              <button v-for="source in sources" :key="source.label" class="source-row" @click="showChunk(source)"><span class="source-label">{{ source.label }}</span><span class="source-copy"><strong>{{ source.name }}</strong><small>片段 {{ source.ordinal }} · 相似度 {{ source.score.toFixed(2) }}</small></span><FileText :size="15" /></button>
+            </section>
+          </div>
+        </div>
+        <div class="composer-wrap">
+          <form class="composer" @submit.prevent="send">
+            <textarea v-model="question" :disabled="busy" rows="1" placeholder="给 Bot 发送消息…" @keydown="onComposerKeydown"></textarea>
+            <div class="composer-toolbar"><div class="composer-context"><span v-if="currentBot?.mode === 'agent'"><Zap :size="13" /> Agent</span><span v-if="documents.length"><BookOpen :size="13" /> {{ documents.length }} 份知识文档</span><span v-if="!currentBot?.tools.length && currentBot?.mode === 'agent'"><CircleHelp :size="13" /> 尚未启用工具</span></div><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><Send :size="16" /></button></div>
+          </form>
+        </div>
+      </template>
+      <div v-else class="no-conversation"><div class="empty-orbit"><MessageSquare :size="24" /></div><h2>{{ currentBot ? '还没有打开的会话' : '先选择一个 Bot' }}</h2><button v-if="currentBot" class="primary-button" @click="createConversation"><Plus :size="16" /> 新建会话</button><button v-else class="primary-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button></div>
+    </main>
+
+    <aside class="inspector" :class="{ 'drawer-open': inspectorOpen }">
+      <div class="inspector-mobile-head"><strong>{{ inspectorTab === 'knowledge' ? '知识库' : 'Bot 设置' }}</strong><button class="icon-button" aria-label="关闭详情" @click="inspectorOpen = false"><X :size="18" /></button></div>
+      <div class="inspector-tabs"><button :class="{ active: inspectorTab === 'knowledge' }" @click="inspectorTab = 'knowledge'"><BookOpen :size="15" /> 知识库</button><button :class="{ active: inspectorTab === 'settings' }" @click="inspectorTab = 'settings'"><Settings2 :size="15" /> Bot 设置</button></div>
+      <template v-if="inspectorTab === 'knowledge'">
+        <div class="panel-heading"><div><h2>知识库</h2></div><span class="count-pill">{{ documents.length }}</span></div>
+        <label class="dropzone" :class="{ disabled: !selectedBot || busy }"><input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="!selectedBot || busy" @change="upload"><span class="upload-icon"><Plus :size="19" /></span><strong>导入文档</strong><small>TXT · MD · CSV · JSON · PDF · DOCX</small><span class="drop-action">选择文件</span></label>
+        <div v-if="progress && !selectedConversation" class="panel-progress">{{ progress }}</div>
+        <div class="document-list">
+          <article v-for="doc in documents" :key="doc.id" class="document-card">
+            <div class="document-icon"><FileText :size="17" /></div><div class="document-copy"><strong :title="doc.name">{{ doc.name }}</strong><small>{{ doc.chunks }} 个片段</small></div>
+            <div class="document-actions"><label class="small-icon-button" title="替换文档" aria-label="替换文档"><input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="busy" @change="replaceUpload($event, doc.id)"><RefreshCw :size="15" /></label><button class="small-icon-button danger-hover" title="删除文档" aria-label="删除文档" :disabled="busy" @click="removeDocument(doc.id)"><X :size="15" /></button></div>
+            <span class="document-model">{{ doc.embeddingModel }}</span>
+          </article>
+          <div v-if="selectedBot && !documents.length" class="empty-panel"><BookOpen :size="21" /><strong>暂无文档</strong></div>
+          <div v-if="!selectedBot" class="empty-panel"><BotIcon :size="21" /><strong>选择一个 Bot</strong></div>
+        </div>
+      </template>
+      <template v-else>
+        <div class="panel-heading"><div><h2>Bot 设置</h2></div><span v-if="currentBot" class="mode-badge" :class="draft.mode">{{ draft.mode === 'agent' ? 'Agent' : '聊天' }}</span></div>
+        <form v-if="currentBot" class="settings-form" @submit.prevent="saveBot">
+          <label>名称<input v-model="draft.name" maxlength="60" required></label>
+          <label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label>
+          <label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label>
+          <div class="field-label">运行模式</div>
+          <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'; draft.tools = []"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+          <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000" placeholder="为这个 Bot 设定稳定的行为规则"></textarea></label>
+          <div v-if="draft.mode === 'agent'" class="tool-picker"><div class="tool-picker-heading"><strong>可用工具</strong><span>{{ draft.tools.length }} / {{ toolOptions.length }}</span></div>
+            <label v-for="tool in toolOptions" :key="tool.id" class="tool-choice" :class="{ checked: draft.tools.includes(tool.id) }"><input v-model="draft.tools" type="checkbox" :value="tool.id"><span class="tool-choice-icon"><component :is="tool.icon" :size="16" /></span><span class="tool-choice-copy"><strong>{{ tool.label }}</strong><small v-if="'needsKey' in tool" class="key-hint">需要搜索服务密钥</small></span><span class="check-indicator"><Check v-if="draft.tools.includes(tool.id)" :size="12" /></span></label>
+          </div>
+          <div v-if="draft.mode === 'chat'" class="chat-mode-note"><MessageSquare :size="15" /> 纯聊天</div>
+          <button class="primary-button save-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Check :size="16" /> 保存设置</button>
+        </form>
+        <div v-else class="empty-panel settings-empty"><Settings2 :size="21" /><strong>选择一个 Bot</strong></div>
+      </template>
+    </aside>
+
+    <div v-if="navOpen || inspectorOpen" class="mobile-scrim" @click="navOpen = false; inspectorOpen = false"></div>
+    <div v-if="error" class="toast-error"><span>{{ error }}</span><button class="small-icon-button" aria-label="关闭错误提示" @click="error = ''"><X :size="15" /></button></div>
+
+    <div v-if="createOpen" class="modal-backdrop" @click.self="createOpen = false">
+      <form class="create-dialog" role="dialog" aria-modal="true" aria-labelledby="create-bot-title" @submit.prevent="createBot" @keydown.esc="createOpen = false">
+        <header><div><div class="dialog-icon"><BotIcon :size="19" /></div><h2 id="create-bot-title">新建 Bot</h2></div><button type="button" class="icon-button" aria-label="关闭" @click="createOpen = false"><X :size="18" /></button></header>
+        <label>名称<input v-model="draft.name" autofocus maxlength="60" placeholder="例如：研究助手" required></label>
+        <div class="form-row"><label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label><label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label></div>
+        <div class="field-label">运行模式</div><div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'; draft.tools = []"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+        <label>系统提示词<textarea v-model="draft.systemPrompt" rows="4" maxlength="32000"></textarea></label>
+        <div v-if="draft.mode === 'agent'" class="create-tools"><label v-for="tool in toolOptions" :key="tool.id"><input v-model="draft.tools" type="checkbox" :value="tool.id"><span>{{ tool.label }}</span></label></div>
+        <footer><button type="button" class="secondary-button" @click="createOpen = false">取消</button><button class="primary-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Plus :size="15" /> 创建 Bot</button></footer>
+      </form>
+    </div>
+
+    <div v-if="preview" class="modal-backdrop" @click.self="preview = ''"><section class="preview-dialog" role="dialog" aria-modal="true" :aria-label="previewTitle" @keydown.esc="preview = ''"><header><div><FileText :size="18" /><strong>{{ previewTitle }}</strong></div><button class="icon-button" aria-label="关闭" @click="preview = ''"><X :size="18" /></button></header><pre>{{ preview }}</pre></section></div>
   </div>
 </template>

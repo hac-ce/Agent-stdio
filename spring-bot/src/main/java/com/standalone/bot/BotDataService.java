@@ -17,7 +17,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 @Service
 public class BotDataService {
-    private static final List<String> SUPPORTED_TOOLS = List.of("current_time", "calculate");
+    private static final List<String> SUPPORTED_TOOLS = List.of(
+            "current_time", "calculate", "convert_units", "date_difference", "web_search", "workspace_file");
     private final BotStore store;
     private final UserService users;
     private final ObjectMapper json;
@@ -107,6 +108,12 @@ public class BotDataService {
     public void deleteBot(Authentication auth, String id) {
         try (Connection db = open(auth)) {
             requireBot(db, id);
+            try (var active = db.prepareStatement("SELECT 1 FROM chat_turns WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?) AND status IN ('queued','running') LIMIT 1")) {
+                active.setString(1, id);
+                try (var rows = active.executeQuery()) {
+                    if (rows.next()) throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot delete a Bot while a reply is running");
+                }
+            }
             db.setAutoCommit(false);
             try {
                 try (var toolCalls = db.prepareStatement("DELETE FROM tool_calls WHERE turn_id IN (SELECT id FROM chat_turns WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?))");
@@ -158,6 +165,33 @@ public class BotDataService {
                 insert.executeUpdate();
             }
             return new Conversation(id, botId, title, "", now, now);
+        } catch (SQLException e) { throw unavailable(e); }
+    }
+
+    public void deleteConversation(Authentication auth, String botId, String conversationId) {
+        try (Connection db = open(auth)) {
+            requireConversation(db, botId, conversationId);
+            try (var active = db.prepareStatement("SELECT 1 FROM chat_turns WHERE conversation_id=? AND status IN ('queued','running') LIMIT 1")) {
+                active.setString(1, conversationId);
+                try (var rows = active.executeQuery()) {
+                    if (rows.next()) throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot delete a conversation while a reply is running");
+                }
+            }
+            db.setAutoCommit(false);
+            try (var toolCalls = db.prepareStatement("DELETE FROM tool_calls WHERE turn_id IN (SELECT id FROM chat_turns WHERE conversation_id=?)");
+                 var sources = db.prepareStatement("DELETE FROM turn_sources WHERE turn_id IN (SELECT id FROM chat_turns WHERE conversation_id=?)");
+                 var turns = db.prepareStatement("DELETE FROM chat_turns WHERE conversation_id=?");
+                 var requests = db.prepareStatement("DELETE FROM chat_requests WHERE conversation_id=?");
+                 var messages = db.prepareStatement("DELETE FROM messages WHERE conversation_id=?");
+                 var conversation = db.prepareStatement("DELETE FROM conversations WHERE id=? AND bot_id=?")) {
+                toolCalls.setString(1, conversationId); toolCalls.executeUpdate();
+                sources.setString(1, conversationId); sources.executeUpdate();
+                turns.setString(1, conversationId); turns.executeUpdate();
+                requests.setString(1, conversationId); requests.executeUpdate();
+                messages.setString(1, conversationId); messages.executeUpdate();
+                conversation.setString(1, conversationId); conversation.setString(2, botId); conversation.executeUpdate();
+                db.commit();
+            } catch (SQLException e) { db.rollback(); throw e; }
         } catch (SQLException e) { throw unavailable(e); }
     }
 
@@ -213,6 +247,17 @@ public class BotDataService {
                     }
                 }
                 Message message = insertUserMessage(db, conversationId, text);
+                if (conversation.title().isBlank() || conversation.title().equals("新对话")) {
+                    String title = text.replaceAll("\\s+", " ").trim();
+                    int count = title.codePointCount(0, title.length());
+                    if (count > 48) title = title.substring(0, title.offsetByCodePoints(0, 48)) + "…";
+                    try (var update = db.prepareStatement("UPDATE conversations SET title=?,updated_at=? WHERE id=?")) {
+                        update.setString(1, title);
+                        update.setLong(2, System.currentTimeMillis());
+                        update.setString(3, conversationId);
+                        update.executeUpdate();
+                    }
+                }
                 String context = contextSnapshot(db, bot, conversation, conversationId);
                 String turnId = UUID.randomUUID().toString();
                 long now = System.currentTimeMillis();

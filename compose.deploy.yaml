@@ -51,6 +51,7 @@ services:
       AGENT_GATEWAY_HOST: spring-gateway
     volumes:
       - model_cache:/models
+      - bot_workspaces:/workspace
     depends_on:
       - spring-gateway
     restart: unless-stopped
@@ -73,6 +74,8 @@ services:
       RAG_PG_JDBC_URL: jdbc:postgresql://rag-postgres:5432/bot_rag
       RAG_PG_USER: bot_rag
       RAG_PG_PASSWORD: ${RAG_PG_PASSWORD:?Set RAG_PG_PASSWORD in deploy/deploy.env}
+      BOT_COOKIE_SAME_SITE: ${BOT_COOKIE_SAME_SITE:-none}
+      BOT_COOKIE_SECURE: ${BOT_COOKIE_SECURE:-true}
       RAG_VECTOR_DIMENSIONS: 384
     volumes:
       - bot_data:/data
@@ -106,3 +109,4 @@ volumes:
   gateway_data:
   rag_pg_data:
   model_cache:
+  bot_workspaces:

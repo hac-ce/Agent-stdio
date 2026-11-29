@@ -32,14 +32,19 @@ def start(command, env, cwd):
 
 def main():
     local_embedding = os.environ.get("RAG_TEST_LOCAL_EMBEDDING") == "1"
+    docker = shutil.which("docker")
+    if not docker or subprocess.run([docker, "info"], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL).returncode != 0:
+        print("SKIP: full-chain test requires a running Docker daemon for pgvector")
+        return
     pg_password = secrets.token_urlsafe(24)
     container = subprocess.check_output([
-        "docker", "run", "--rm", "-d", "-e", f"POSTGRES_PASSWORD={pg_password}",
+        docker, "run", "--rm", "-d", "-e", f"POSTGRES_PASSWORD={pg_password}",
         "-e", "POSTGRES_USER=bot_rag", "-e", "POSTGRES_DB=bot_rag",
         "-p", "127.0.0.1::5432", "pgvector/pgvector:pg16"], text=True).strip()
-    pg_port = subprocess.check_output(["docker", "port", container, "5432/tcp"], text=True).strip().rsplit(":", 1)[1]
+    pg_port = subprocess.check_output([docker, "port", container, "5432/tcp"], text=True).strip().rsplit(":", 1)[1]
     for _ in range(100):
-        ready = subprocess.run(["docker", "exec", container, "pg_isready", "-U", "bot_rag", "-d", "bot_rag"],
+        ready = subprocess.run([docker, "exec", container, "pg_isready", "-U", "bot_rag", "-d", "bot_rag"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if ready.returncode == 0:
             break
@@ -126,7 +131,8 @@ def main():
                 assert "smoke-gateway-key" not in directory.text
                 bot = client.post("/api/bot-data/bots", headers=headers, json={
                     "name": "Smoke Agent", "defaultModel": "smoke-model", "modelSource": "account_pool",
-                    "mode": "agent", "tools": ["calculate"]})
+                    "mode": "agent", "tools": ["calculate", "current_time", "convert_units",
+                                                   "date_difference", "web_search"]})
                 assert bot.status_code == 201, bot.text
                 bot_id = bot.json()["id"]
                 conversation = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
@@ -148,8 +154,24 @@ def main():
                 tools = client.get(base + f"/turns/{turn_id}/tools").json()
                 assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == "Result 6", messages
                 assert tools[0]["name"] == "calculate" and tools[0]["ok"] is True, tools
+                assert client.get(f"/api/bot-data/bots/{bot_id}/conversations").json()[0]["title"] == "What is 2 * 3?"
                 assert any(request["model"] == "fail-native" for _, request in Upstream.calls)
                 assert any(request["model"] == "success-native" for _, request in Upstream.calls)
+                conversion = client.post(base + "/chat", headers=headers,
+                                         json={"text": "Convert 18 Celsius to Fahrenheit.",
+                                               "requestId": "full_chain_convert_123"})
+                assert conversion.status_code == 201, conversion.text
+                conversion_id = conversion.json()["id"]
+                for _ in range(150):
+                    conversion_turn = client.get(base + f"/turns/{conversion_id}").json()
+                    if conversion_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert conversion_turn["status"] == "done", conversion_turn
+                messages = client.get(base + "/messages").json()
+                conversion_tools = client.get(base + f"/turns/{conversion_id}/tools").json()
+                assert messages[-1]["role"] == "assistant" and "64.4 F" in messages[-1]["content"], messages[-1]
+                assert conversion_tools[0]["name"] == "convert_units" and conversion_tools[0]["ok"] is True, conversion_tools
                 document = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
                                        files={"file": ("facts.txt", b"The project mascot is cobalt fox.", "text/plain")})
                 assert document.status_code == 201, document.text
@@ -248,14 +270,14 @@ def main():
                 assert invalid_turn["status"] == "error", invalid_turn
                 assert not any(message["content"] == "Unsupported [来源9]." for message in client.get(base + "/messages").json())
                 assert client.delete(f"/api/bot-data/bots/{bot_id}", headers=headers).status_code == 200
-                after_bot_delete = subprocess.check_output(["docker", "exec", container, "psql", "-U", "bot_rag",
+                after_bot_delete = subprocess.check_output([docker, "exec", container, "psql", "-U", "bot_rag",
                     "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_documents"], text=True).strip()
                 assert after_bot_delete == "0", after_bot_delete
                 print("PASS: document upload -> embedding -> retrieval -> cited answer and source")
                 print("PASS: atomic replacement creates a new document ID and invalid citations fail")
                 print("PASS: another user cannot read Bot documents or turn sources")
                 print("PASS: deleting a Bot removes its pgvector documents")
-                print("PASS: Spring login/Bot -> LangGraph tool -> Spring gateway failover -> saved reply")
+                print("PASS: Spring login/Bot -> LangGraph calculate/conversion -> Spring gateway failover -> saved replies")
     finally:
         for process in reversed(processes):
             process.terminate()
@@ -267,7 +289,7 @@ def main():
         for server in providers:
             server.shutdown()
             server.server_close()
-        subprocess.run(["docker", "stop", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([docker, "stop", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(20):
             try:
                 shutil.rmtree(temp_dir)

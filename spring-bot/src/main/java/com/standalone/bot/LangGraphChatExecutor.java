@@ -72,7 +72,7 @@ public class LangGraphChatExecutor {
             String question = context.messages().getLast().content();
             KnowledgeService.Context retrieved = knowledge.retrieve(userId, botId, question, turnId);
             String system = context.systemPrompt() + (retrieved.prompt().isEmpty() ? "" : "\n\n" + retrieved.prompt());
-            var body = new SpringRequest(context.botId(), context.conversationId(), model,
+            var body = new SpringRequest(userId, context.botId(), context.conversationId(), model,
                     system, context.messages(),
                     context.mode().equals("agent") ? context.tools() : List.of(),
                     new Gateway(route.baseUrl(), route.apiKey()));
@@ -133,6 +133,6 @@ public class LangGraphChatExecutor {
     public void shutdown() { workers.shutdownNow(); }
 
     private record Gateway(String baseUrl, String apiKey) {}
-    private record SpringRequest(String botId, String conversationId, String model, String system,
+    private record SpringRequest(String userId, String botId, String conversationId, String model, String system,
             List<BotDataService.ContextMessage> messages, List<String> tools, Gateway gateway) {}
 }

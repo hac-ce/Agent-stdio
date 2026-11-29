@@ -12,6 +12,13 @@ model-sources.json
 .env
 frontend/node_modules/
 frontend/dist/
+frontend/src-tauri/target/
+frontend/src-tauri/gen/
+frontend/src-tauri/icons/android/
+frontend/src-tauri/icons/ios/
+frontend/src-tauri/icons/64x64.png
+frontend/src-tauri/icons/Square*Logo.png
+frontend/src-tauri/icons/StoreLogo.png
 .cache/
 deploy/deploy.env
 deploy/config/model-sources.json

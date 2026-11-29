@@ -52,17 +52,24 @@ class Upstream(BaseHTTPRequestHandler):
         elif has_rag:
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": "The mascot is cobalt fox [来源1]."}, "finish_reason": "stop"}]}]
         elif request.get("tools") and not has_tool_result:
+            offered = {item["function"]["name"] for item in request["tools"]}
+            wants_conversion = "18" in str(request["messages"][-1].get("content", "")) and "convert_units" in offered
+            name = "convert_units" if wants_conversion else "calculate"
+            arguments = ('{"value":"18","from_unit":"C","to_unit":"F"}' if wants_conversion
+                         else '{"left":"2","operator":"*","right":"3"}')
             chunks = [
                 {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [
                     {"index": 0, "id": "call_1", "type": "function", "function": {
-                        "name": "calculate", "arguments": '{"left":"2","operator":"*","right":"3"}'}}
+                        "name": name, "arguments": arguments}}
                 ]}}]},
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
             ]
         else:
+            tool_result = next((message.get("content", "") for message in reversed(request["messages"])
+                                if message.get("role") == "tool"), "6")
+            final_text = f"Converted {tool_result}" if "convert_units" in str(request["messages"]) else f"Result {tool_result}"
             chunks = [
-                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Result "}}]},
-                {"choices": [{"index": 0, "delta": {"content": "6"}, "finish_reason": "stop"}]},
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": final_text}, "finish_reason": "stop"}]},
             ]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -151,7 +158,17 @@ def main():
                     plain_events = [json.loads(line) for line in plain.text.splitlines()]
                     assert plain_events[-1] == {"type": "done", "text": "Result 6"}, plain_events
                     assert len(Upstream.calls) == 6, Upstream.calls
-                    print("PASS: LangGraph pure chat and tool turn -> Spring gateway -> provider failover")
+                    turn["tools"] = ["convert_units"]
+                    turn["messages"] = [{"role": "user", "content": "Convert 18 Celsius to Fahrenheit."}]
+                    with TestClient(app) as client:
+                        conversion = client.post("/spring/turns", json=turn,
+                                                 headers={"Authorization": "Bearer smoke-agent-token"})
+                    assert conversion.status_code == 200, conversion.text
+                    conversion_events = [json.loads(line) for line in conversion.text.splitlines()]
+                    assert {"type": "tool", "name": "convert_units", "ok": True} in conversion_events, conversion_events
+                    assert conversion_events[-1] == {"type": "done", "text": "Converted 18 C = 64.4 F"}, conversion_events
+                    assert len(Upstream.calls) == 10, Upstream.calls
+                    print("PASS: LangGraph chat, calculate and unit conversion -> gateway -> provider failover")
                 finally:
                     process.terminate()
                     try:

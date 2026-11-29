@@ -26,11 +26,11 @@ spring-gateway (127.0.0.1:18200)
 ## 目录和范围
 
 - `spring-bot/`：Spring Security 表单登录、BCrypt 账号、管理员创建成员、每个用户独立的加密 SQLite Bot 数据、会话、消息、回合状态和 SSE 事件。
-- `langgraph-agent/`：FastAPI 接受 Spring 服务令牌；LangGraph 编排模型节点和工具节点。现有工具为 `calculate` 与 `current_time`；文档使用 markdown-it-py 解析 Markdown、LangChain Text Splitters 切块、FastEmbed 生成本地 Embedding。设置 `RAG_EMBEDDING_BASE_URL` 后可改用外部 OpenAI 兼容服务。
+- `langgraph-agent/`：FastAPI 接受 Spring 服务令牌；LangGraph 编排模型节点和工具节点。内置计算、时间、单位、日期、网页搜索及 Bot 私有工作区文件读写工具；文件工具只读写当前用户/Bot 的 UTF-8 文件，不执行任意 shell 命令。文档使用 markdown-it-py 解析 Markdown、LangChain Text Splitters 切块、FastEmbed 生成本地 Embedding。设置 `RAG_EMBEDDING_BASE_URL` 后可改用外部 OpenAI 兼容服务。
 - `spring-gateway/`：按网关 key、允许模型和候选供应商路由请求；限速和总额度写入 SQLite；供应商出现可重试错误时故障切换。
-- `frontend/`：独立 Vue 3 前端，使用 Vite 开发代理对接 Spring 的 Cookie、CSRF、Bot、会话和知识库接口。
+- `frontend/`：Vue 3 前端，使用 Vite 开发代理对接 Spring 的 Cookie、CSRF、Bot、会话和知识库接口；Tauri v2 可打包 Windows 桌面外壳。桌面程序仍需本机 Compose 服务运行，打包说明见 [deploy/README.md](deploy/README.md)。
 
-知识库使用 PostgreSQL + pgvector，文档片段和向量按用户 ID、Bot ID 隔离；检索在数据库执行余弦距离排序并取前 5 个结果。目前采用精确检索，尚未建立 HNSW/IVFFlat 近似索引。Bot 与会话保存在 SQLite，回合引用元数据在加密 Bot 库。Agent 采用模型工具调用后返回模型的循环，接近 ReAct 的“行动—观察”部分，但没有独立的 Planning & Executor 规划层，也没有显式 ReAct 思考轨迹。RAG 在进入 LangGraph 聊天图前检索。本地 Docker 部署已验证，真实 DeepSeek 的纯聊天和 `calculate` 工具调用已通过；真实模型的 RAG 回答质量尚未系统评估。两个示例供应商默认禁用，本地模拟测试不需要真实 API key。
+知识库使用 PostgreSQL + pgvector，文档片段和向量按用户 ID、Bot ID 隔离；检索在数据库执行余弦距离排序并取前 5 个结果。目前采用精确检索，尚未建立 HNSW/IVFFlat 近似索引。Bot 与会话保存在 SQLite，回合引用元数据在加密 Bot 库。Agent 采用模型工具调用后返回模型的循环，接近 ReAct 的“行动—观察”部分，但没有独立的 Planning & Executor 规划层，也没有显式 ReAct 思考轨迹。RAG 在进入 LangGraph 聊天图前检索。本地 Docker 部署已验证，真实 DeepSeek 的纯聊天和 `calculate` 工具调用已通过；新增的单位换算和日期工具以本地测试验证，网页搜索需要配置 Tavily Key 后再验收。真实模型的 RAG 回答质量尚未系统评估。两个示例供应商默认禁用，本地模拟测试不需要真实 API key。
 
 RAG 路径：Vue 上传文件 → Spring 校验用户和 Bot → Python 提取 TXT/MD/CSV/JSON/PDF/DOCX 正文、切块并生成 Embedding → Spring 将片段与归一化向量写入 pgvector。发消息后，Spring 对问题生成向量，让 PostgreSQL 检索最多 5 个片段，把引用标签和片段加入本回合的系统上下文，再交给 LangGraph。Spring 在保存回答前校验 `[来源N]` 是否属于本回合检索来源；出现无效编号时将该回合标为失败。此校验不判断引用片段是否真的支持回答事实。前端可读取本回合记录的来源及原片段。扫描版 PDF 没有 OCR。原文件没有保存；重新索引需要在界面选择文件并重新上传。替换在一个数据库事务中删除旧索引并写入新索引，生成新的文档 ID；历史来源的元数据仍在，但被替换或删除的旧片段不可再打开。
 
@@ -100,6 +100,8 @@ java -jar .\spring-bot\target\spring-bot-0.1.0-SNAPSHOT.jar
 ```powershell
 # Agent 终端；令牌须与 Bot 相同
 $env:AGENT_SERVICE_TOKEN='replace-with-a-long-random-service-token'
+# 可选：配置 Tavily 网页搜索工具
+# $env:TAVILY_API_KEY='your-tavily-key'
 # 默认使用本地 FastEmbed 多语言模型，无需 Embedding API Key。
 # 可选：设置 RAG_EMBEDDING_BASE_URL、RAG_EMBEDDING_MODEL，改用外部服务。
 # 若外部服务需要认证，再设置 RAG_EMBEDDING_API_KEY。
