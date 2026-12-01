@@ -103,6 +103,7 @@ def main():
                            SMOKE_GATEWAY_KEY="smoke-gateway-key")
             agent_env = os.environ.copy()
             agent_env["AGENT_SERVICE_TOKEN"] = "full-chain-agent-token"
+            agent_env["BOT_WORKSPACE_ROOT"] = str(temp / "workspaces")
             if os.environ.get("RAG_RERANK_CACHE_DIR"):
                 agent_env["RAG_RERANK_CACHE_DIR"] = os.environ["RAG_RERANK_CACHE_DIR"]
             if local_embedding:
