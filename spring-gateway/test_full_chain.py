@@ -25,9 +25,10 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def start(command, env, cwd):
-    return subprocess.Popen(command, env=env, cwd=cwd,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def start(command, env, cwd, log_path):
+    with open(log_path, "w", encoding="utf-8") as output:
+        return subprocess.Popen(command, env=env, cwd=cwd,
+                                stdout=output, stderr=subprocess.STDOUT)
 
 
 def main():
@@ -57,6 +58,7 @@ def main():
     for server in providers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     processes = []
+    log_paths = []
     try:
         with contextlib.nullcontext(tempfile.mkdtemp(prefix="spring-full-chain-")) as temp_dir:
             temp = Path(temp_dir)
@@ -116,7 +118,9 @@ def main():
                  agent_env, ROOT / "langgraph-agent", "agent", agent_port),
                 (["java", "-jar", str(bot_jar)], bot_env, ROOT / "spring-bot", "bot", bot_port),
             ]:
-                process = start(command, env, cwd)
+                log_path = temp / f"{name}.log"
+                log_paths.append(log_path)
+                process = start(command, env, cwd, log_path)
                 processes.append(process)
                 wait_port(port, process)
             rerank_probe = httpx.post(f"http://127.0.0.1:{agent_port}/internal/rag/rerank",
@@ -343,6 +347,14 @@ def main():
                 print("PASS: another user cannot read Bot documents or turn sources")
                 print("PASS: deleting a Bot removes its pgvector documents")
                 print("PASS: Spring login/Bot -> LangGraph calculate/conversion -> Spring gateway failover -> saved replies")
+    except Exception:
+        for log_path in log_paths:
+            print(f"--- {log_path.name} (last 40 lines) ---", file=sys.stderr)
+            if log_path.exists():
+                print("\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]),
+                      file=sys.stderr)
+        print(f"mock provider requests: {len(Upstream.calls)}", file=sys.stderr)
+        raise
     finally:
         for process in reversed(processes):
             process.terminate()
