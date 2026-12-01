@@ -85,6 +85,9 @@ public class BotStore {
                 statement.execute("CREATE TABLE IF NOT EXISTS tool_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, name TEXT NOT NULL, ok INTEGER NOT NULL, created_at INTEGER NOT NULL)");
                 statement.execute("CREATE INDEX IF NOT EXISTS tool_calls_turn ON tool_calls(turn_id, id)");
                 statement.execute("CREATE TABLE IF NOT EXISTS turn_sources (turn_id TEXT NOT NULL, label TEXT NOT NULL, document_id TEXT NOT NULL, name TEXT NOT NULL, ordinal INTEGER NOT NULL, score REAL NOT NULL, PRIMARY KEY(turn_id,label))");
+                statement.execute("CREATE TABLE IF NOT EXISTS bot_memories (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, content TEXT NOT NULL, source_conversation_id TEXT, source_message_id INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+                statement.execute("CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories(bot_id,updated_at DESC)");
+                statement.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, covered_message_id INTEGER NOT NULL, summary TEXT NOT NULL, updated_at INTEGER NOT NULL)");
             } catch (SQLException e) {
                 connection.close();
                 throw e;

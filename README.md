@@ -6,6 +6,10 @@ GitHub Actions 会在 `main` 的推送和 Pull Request 上构建前端、运行 
 
 可用于简历的项目经历与技术问题见 [docs/RESUME_PROJECT_ZH.md](docs/RESUME_PROJECT_ZH.md)。许可证见 [LICENSE](LICENSE)。
 
+两个项目按请求顺序展开的整体流程见 [Agent Stdio 与 GEO 架构和业务链路](docs/PROJECT_FLOWS_AGENT_GEO.md)，深入复习见 [41 道面试模拟问题与回答要点](docs/INTERVIEW_QA_AGENT_GEO.md)。GEO 的源码位于独立仓库 [hac-ce/GEO](https://github.com/hac-ce/GEO)。
+
+RAG 的精确编号检索、候选重排序、工具执行门禁、摘录式对话压缩和显式跨会话记忆的当前状态见 [docs/RAG_NEXT_STEPS.md](docs/RAG_NEXT_STEPS.md)。扩展评测与失败分析见 [docs/RAG_EVALUATION.md](docs/RAG_EVALUATION.md)。
+
 这是一个面向多用户的 AI Bot 与知识库应用。Vue 提供登录、Bot、对话、文档和引用界面；Spring Boot 管理账号、Bot、会话和消息；Python LangGraph 执行聊天与工具；另一个 Spring Boot 服务负责多供应商网关路由。
 
 ```text
@@ -32,9 +36,9 @@ spring-gateway (127.0.0.1:18200)
 - `spring-gateway/`：按网关 key、允许模型和候选供应商路由请求；限速和总额度写入 SQLite；供应商出现可重试错误时故障切换。
 - `frontend/`：Vue 3 前端，使用 Vite 开发代理对接 Spring 的 Cookie、CSRF、Bot、会话和知识库接口；Tauri v2 可打包 Windows 桌面外壳。桌面程序仍需本机 Compose 服务运行，打包说明见 [deploy/README.md](deploy/README.md)。
 
-知识库使用 PostgreSQL + pgvector，文档片段和向量按用户 ID、Bot ID 隔离；检索在数据库执行余弦距离排序并取前 5 个结果。目前采用精确检索，尚未建立 HNSW/IVFFlat 近似索引。Bot 与会话保存在 SQLite，回合引用元数据在加密 Bot 库。Agent 采用模型工具调用后返回模型的循环，接近 ReAct 的“行动—观察”部分，但没有独立的 Planning & Executor 规划层，也没有显式 ReAct 思考轨迹。RAG 在进入 LangGraph 聊天图前检索。本地 Docker 部署已验证，真实 DeepSeek 的纯聊天和 `calculate` 工具调用已通过；新增的单位换算和日期工具以本地测试验证，网页搜索需要配置 Tavily Key 后再验收。真实模型的 RAG 回答质量尚未系统评估。两个示例供应商默认禁用，本地模拟测试不需要真实 API key。
+知识库使用 PostgreSQL + pgvector，文档片段和向量按用户 ID、Bot ID 隔离；默认检索在数据库执行余弦距离排序，取最多 15 个向量候选，与精确编号候选合并，再选择最多 5 个片段进入模型上下文。候选可以经过有回退的 BM25 词面重排序。设置 `RAG_RERANK_MODE=cross_encoder` 后，向量与词面各取最多 8 个候选，加上精确编号候选，由本地 FastEmbed Cross-Encoder 重排；使用前要预下载模型，部署说明见 [deploy/README.md](deploy/README.md)。固定样本的离线召回与链路验证见 [docs/RAG_EVALUATION.md](docs/RAG_EVALUATION.md)，尚未测得真实模型的回答正确率。目前采用精确向量检索，尚未建立 HNSW/IVFFlat 近似索引。Bot 与会话保存在 SQLite，回合引用元数据在加密 Bot 库。Agent 采用模型工具调用后返回模型的循环，接近 ReAct 的“行动—观察”部分，但没有独立的 Planning & Executor 规划层，也没有显式 ReAct 思考轨迹。RAG 在进入 LangGraph 聊天图前检索。本地 Docker 部署已验证，真实 DeepSeek 的纯聊天和 `calculate` 工具调用已通过；新增的单位换算和日期工具以本地测试验证，网页搜索需要配置 Tavily Key 后再验收。两个示例供应商默认禁用，本地模拟测试不需要真实 API key。
 
-RAG 路径：Vue 上传文件 → Spring 校验用户和 Bot → Python 提取 TXT/MD/CSV/JSON/PDF/DOCX 正文、切块并生成 Embedding → Spring 将片段与归一化向量写入 pgvector。发消息后，Spring 对问题生成向量，让 PostgreSQL 检索最多 5 个片段，把引用标签和片段加入本回合的系统上下文，再交给 LangGraph。Spring 在保存回答前校验 `[来源N]` 是否属于本回合检索来源；出现无效编号时将该回合标为失败。此校验不判断引用片段是否真的支持回答事实。前端可读取本回合记录的来源及原片段。扫描版 PDF 没有 OCR。原文件没有保存；重新索引需要在界面选择文件并重新上传。替换在一个数据库事务中删除旧索引并写入新索引，生成新的文档 ID；历史来源的元数据仍在，但被替换或删除的旧片段不可再打开。
+RAG 路径：Vue 上传文件 → Spring 校验用户和 Bot → Python 提取 TXT/MD/CSV/JSON/PDF/DOCX 正文、切块并生成 Embedding → Spring 将片段与归一化向量写入 pgvector。发消息后，Spring 对问题生成向量，让 PostgreSQL 检索向量候选并补充精确编号候选，把最终最多 5 个引用片段作为低信任参考资料单独传给 LangGraph。Spring 在保存回答前校验 `[来源N]` 是否属于本回合检索来源；出现无效编号时将该回合标为失败。此校验不判断引用片段是否真的支持回答事实。前端可读取本回合记录的来源及原片段。扫描版 PDF 没有 OCR。原文件没有保存；重新索引需要在界面选择文件并重新上传。替换在一个数据库事务中删除旧索引并写入新索引，生成新的文档 ID；历史来源的元数据仍在，但被替换或删除的旧片段不可再打开。
 
 PostgreSQL 数据卷中的文档正文和向量**没有采用原 SQLite 的应用层加密**。当前数据库仅映射到本机回环地址；正式部署时还要设置数据库访问控制、备份和静态数据加密。已有旧版 SQLite 知识表会在 Bot 首次启动时复制到 pgvector，旧表保留作恢复副本；迁移要求 `RAG_VECTOR_DIMENSIONS` 与旧向量维度一致。
 
@@ -147,6 +151,9 @@ $env:RAG_TEST_LOCAL_EMBEDDING='1'
 .\.venv\Scripts\python.exe .\spring-gateway\test_full_chain.py
 Remove-Item Env:RAG_TEST_LOCAL_EMBEDDING
 .\.venv\Scripts\python.exe .\langgraph-agent\evaluate_rag.py
+.\.venv\Scripts\python.exe .\langgraph-agent\evaluate_retrieval.py
 ```
 
 本地模型全链路测试通过了上传、pgvector 写入、检索、来源接口、Markdown 表格行和用户隔离。检索评测固定使用测试集中的 3 份实际说明文档、共 88 个片段，以及 6 个有答案问题和 10 个无答案问题。“包含正确事实的片段”Recall@1 为 5/6，Recall@3 与 Recall@5 均为 6/6；首位片段对应正确事实和来源的比例为 5/6。原来的通用切块在同一批文档上 Recall@1 为 3/6，Recall@3 与 Recall@5 为 4/6。10 道无答案问题中，8 道仍有片段超过现有 0.28 相似度阈值，说明阈值不能证明片段包含答案；因此回答提示词要求模型只根据片段中明确给出的事实作答，没有证据时说明无法确定。评测不调用真实聊天模型，尚未验证最终回答是否遵循该要求或引用是否准确。FlashRank 的多语言候选模型在中英混合问题的试排中把无答案片段排到正确事实前面，因此没有接入生产检索。
+
+上述是早期六题基线。扩展到 24 道有答案题、10 道无答案题后的向量、线上规则模拟、词面检索与切块大小对照，见 [检索评测报告](docs/RAG_EVALUATION.md)；该评测同样不计算最终回答正确率。

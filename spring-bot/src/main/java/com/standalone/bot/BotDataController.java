@@ -25,12 +25,14 @@ public class BotDataController {
     private final ChatEventHub events;
     private final LangGraphChatExecutor executor;
     private final KnowledgeService knowledge;
+    private final BotMemoryService memories;
 
-    public BotDataController(BotDataService data, ChatEventHub events, LangGraphChatExecutor executor, KnowledgeService knowledge) {
+    public BotDataController(BotDataService data, ChatEventHub events, LangGraphChatExecutor executor, KnowledgeService knowledge, BotMemoryService memories) {
         this.data = data;
         this.events = events;
         this.executor = executor;
         this.knowledge = knowledge;
+        this.memories = memories;
     }
 
     @GetMapping("/bots")
@@ -64,6 +66,30 @@ public class BotDataController {
         return data.conversations(auth, botId);
     }
 
+    @GetMapping("/bots/{botId}/memories")
+    public List<BotMemoryService.Memory> memories(Authentication auth, @PathVariable String botId) {
+        return memories.list(auth, botId);
+    }
+
+    @PostMapping("/bots/{botId}/memories")
+    @ResponseStatus(HttpStatus.CREATED)
+    public BotMemoryService.Memory createMemory(Authentication auth, @PathVariable String botId,
+                                                @RequestBody BotMemoryService.MemoryInput input) {
+        return memories.create(auth, botId, input);
+    }
+
+    @PutMapping("/bots/{botId}/memories/{memoryId}")
+    public BotMemoryService.Memory updateMemory(Authentication auth, @PathVariable String botId,
+            @PathVariable String memoryId, @RequestBody BotMemoryService.MemoryInput input) {
+        return memories.update(auth, botId, memoryId, input);
+    }
+
+    @DeleteMapping("/bots/{botId}/memories/{memoryId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteMemory(Authentication auth, @PathVariable String botId, @PathVariable String memoryId) {
+        memories.delete(auth, botId, memoryId);
+    }
+
     @PostMapping("/bots/{botId}/conversations")
     @ResponseStatus(HttpStatus.CREATED)
     public BotDataService.Conversation createConversation(Authentication auth, @PathVariable String botId,
@@ -82,6 +108,26 @@ public class BotDataController {
     public List<BotDataService.Message> messages(Authentication auth, @PathVariable String botId,
                                                   @PathVariable String conversationId) {
         return data.messages(auth, botId, conversationId);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/summary")
+    public ResponseEntity<BotDataService.ConversationSummary> summary(Authentication auth,@PathVariable String botId,
+            @PathVariable String conversationId) {
+        var summary=data.summary(auth,botId,conversationId);
+        return summary==null?ResponseEntity.noContent().build():ResponseEntity.ok(summary);
+    }
+
+    @PostMapping("/bots/{botId}/conversations/{conversationId}/summary/rebuild")
+    public ResponseEntity<BotDataService.ConversationSummary> rebuildSummary(Authentication auth,@PathVariable String botId,
+            @PathVariable String conversationId) {
+        var summary=data.rebuildSummary(auth,botId,conversationId);
+        return summary==null?ResponseEntity.noContent().build():ResponseEntity.ok(summary);
+    }
+
+    @DeleteMapping("/bots/{botId}/conversations/{conversationId}/summary")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void clearSummary(Authentication auth,@PathVariable String botId,@PathVariable String conversationId) {
+        data.clearSummary(auth,botId,conversationId);
     }
 
     @PostMapping("/bots/{botId}/conversations/{conversationId}/chat")
@@ -106,6 +152,13 @@ public class BotDataController {
     public BotDataService.ChatTurn turn(Authentication auth, @PathVariable String botId,
             @PathVariable String conversationId, @PathVariable String turnId) {
         return data.turn(auth, botId, conversationId, turnId);
+    }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/latest")
+    public ResponseEntity<BotDataService.ChatTurn> latestTurn(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId) {
+        BotDataService.ChatTurn turn = data.latestTurn(auth, botId, conversationId);
+        return turn == null ? ResponseEntity.noContent().build() : ResponseEntity.ok(turn);
     }
 
     @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/tools")

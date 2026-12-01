@@ -52,14 +52,14 @@ def markdown_blocks(text: str) -> list[str]:
     return blocks
 
 
-def chunk_document(name: str, text: str, tokenizer=None) -> list[str]:
+def chunk_document(name: str, text: str, tokenizer=None, *, token_chunk_size: int = 120) -> list[str]:
     """Split parsed blocks with LangChain's recursive text splitter."""
     if tokenizer is None:
         splitter = RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=120)
     else:
         length = lambda value: len(tokenizer.encode(value, add_special_tokens=False).ids)
         splitter = RecursiveCharacterTextSplitter(
-            chunk_size=120, chunk_overlap=20, length_function=length,
+            chunk_size=token_chunk_size, chunk_overlap=min(20, token_chunk_size // 4), length_function=length,
             separators=["\n\n", "\n", " ", ""],
         )
     blocks = markdown_blocks(text) if name.lower().endswith(".md") else [text]

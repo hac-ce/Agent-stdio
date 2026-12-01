@@ -32,6 +32,8 @@ def start(command, env, cwd):
 
 def main():
     local_embedding = os.environ.get("RAG_TEST_LOCAL_EMBEDDING") == "1"
+    rerank_mode = os.environ.get("RAG_RERANK_MODE", "bm25")
+    assert rerank_mode in ("bm25", "cross_encoder")
     docker = shutil.which("docker")
     if not docker or subprocess.run([docker, "info"], stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL).returncode != 0:
@@ -95,9 +97,12 @@ def main():
                            RAG_PG_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{pg_port}/bot_rag",
                            RAG_PG_USER="bot_rag", RAG_PG_PASSWORD=pg_password,
                            RAG_VECTOR_DIMENSIONS="384" if local_embedding else "2",
+                           RAG_RERANK_MODE=rerank_mode,
                            SMOKE_GATEWAY_KEY="smoke-gateway-key")
             agent_env = os.environ.copy()
             agent_env["AGENT_SERVICE_TOKEN"] = "full-chain-agent-token"
+            if os.environ.get("RAG_RERANK_CACHE_DIR"):
+                agent_env["RAG_RERANK_CACHE_DIR"] = os.environ["RAG_RERANK_CACHE_DIR"]
             if local_embedding:
                 agent_env.pop("RAG_EMBEDDING_BASE_URL", None)
                 agent_env.pop("RAG_EMBEDDING_MODEL", None)
@@ -114,6 +119,14 @@ def main():
                 process = start(command, env, cwd)
                 processes.append(process)
                 wait_port(port, process)
+            rerank_probe = httpx.post(f"http://127.0.0.1:{agent_port}/internal/rag/rerank",
+                headers={"Authorization": "Bearer full-chain-agent-token"},
+                json={"question": "What is the project mascot?",
+                      "passages": ["The mascot is cobalt fox.", "The budget is 12 dollars."],
+                      "mode": rerank_mode}, timeout=15)
+            assert rerank_probe.status_code == 200, rerank_probe.text
+            assert rerank_probe.json()["method"] == rerank_mode, rerank_probe.text
+            assert rerank_probe.json()["order"] == [0, 1], rerank_probe.text
             with httpx.Client(base_url=f"http://127.0.0.1:{bot_port}", follow_redirects=False, timeout=10) as client:
                 csrf = client.get("/api/csrf").json()
                 login = client.post("/login", data={"username": "alice", "password": "test-password-long",
@@ -140,16 +153,19 @@ def main():
                 assert conversation.status_code == 201, conversation.text
                 conv_id = conversation.json()["id"]
                 base = f"/api/bot-data/bots/{bot_id}/conversations/{conv_id}"
+                assert client.get(base + "/turns/latest").status_code == 204
                 chat = client.post(base + "/chat", headers=headers,
                                    json={"text": "What is 2 * 3?", "requestId": "full_chain_smoke_123456"})
                 assert chat.status_code == 201, chat.text
                 turn_id = chat.json()["id"]
+                assert client.get(base + "/turns/latest").json()["id"] == turn_id
                 for _ in range(150):
                     turn = client.get(base + f"/turns/{turn_id}").json()
                     if turn["status"] in ("done", "error"):
                         break
                     time.sleep(0.1)
                 assert turn["status"] == "done", turn
+                assert client.get(base + "/turns/latest").json()["status"] == "done"
                 messages = client.get(base + "/messages").json()
                 tools = client.get(base + f"/turns/{turn_id}/tools").json()
                 assert messages[-1]["role"] == "assistant" and messages[-1]["content"] == "Result 6", messages
@@ -195,6 +211,52 @@ def main():
                 assert len(rag_sources) == 1 and rag_sources[0]["documentId"] == doc_id, rag_sources
                 chunk = client.get(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/chunks/1").json()
                 assert "cobalt fox" in chunk["text"]
+                memory = client.post(f"/api/bot-data/bots/{bot_id}/memories", headers=headers,
+                    json={"content": "My preferred project name is Agent Stdio.",
+                          "sourceConversationId": conv_id, "sourceMessageId": rag_messages[-2]["id"]})
+                assert memory.status_code == 201, memory.text
+                memory_id = memory.json()["id"]
+                assert client.get(f"/api/bot-data/bots/{bot_id}/memories").json()[0]["id"] == memory_id
+                changed = client.put(f"/api/bot-data/bots/{bot_id}/memories/{memory_id}", headers=headers,
+                                     json={"content": "My preferred project name is Agent Stdio 2."})
+                assert changed.status_code == 200 and "Stdio 2" in changed.json()["content"]
+                second_conv = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
+                                          json={"title": "Memory check"})
+                assert second_conv.status_code == 201
+                second_base = f"/api/bot-data/bots/{bot_id}/conversations/{second_conv.json()['id']}"
+                assert client.get(f"/api/bot-data/bots/{bot_id}/memories").json()[0]["content"].endswith("Stdio 2.")
+                memory_chat = client.post(second_base + "/chat", headers=headers,
+                    json={"text": "What name did I ask you to remember?", "requestId": "memory_chat_123456"})
+                assert memory_chat.status_code == 201, memory_chat.text
+                for _ in range(150):
+                    memory_turn = client.get(second_base + f"/turns/{memory_chat.json()['id']}").json()
+                    if memory_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert memory_turn["status"] == "done", memory_turn
+                assert any("Agent Stdio 2" in str(request.get("messages", "")) for _, request in Upstream.calls
+                           if request.get("model") == "success-native")
+                assert client.delete(f"/api/bot-data/bots/{bot_id}/memories/{memory_id}", headers=headers).status_code == 204
+                assert client.get(f"/api/bot-data/bots/{bot_id}/memories").json() == []
+                wrong = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
+                    files={"file": ("clause-730.txt", b"Clause 7.30 penalty is 99 percent.", "text/plain")})
+                exact = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
+                    files={"file": ("clause-73.txt", b"Clause 7.3 penalty is 5 percent.", "text/plain")})
+                assert wrong.status_code == 201 and exact.status_code == 201, (wrong.text, exact.text)
+                exact_id = exact.json()["id"]
+                exact_chat = client.post(second_base + "/chat", headers=headers,
+                    json={"text": "What is the penalty in clause 7.3?", "requestId": "exact_clause_123456"})
+                assert exact_chat.status_code == 201, exact_chat.text
+                for _ in range(150):
+                    exact_turn = client.get(second_base + f"/turns/{exact_chat.json()['id']}").json()
+                    if exact_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert exact_turn["status"] == "done", exact_turn
+                exact_sources = client.get(second_base + f"/turns/{exact_chat.json()['id']}/sources").json()
+                assert exact_sources[0]["documentId"] == exact_id, exact_sources
+                assert client.delete(f"/api/bot-data/bots/{bot_id}/knowledge/{exact_id}", headers=headers).status_code == 204
+                assert client.delete(f"/api/bot-data/bots/{bot_id}/knowledge/{wrong.json()['id']}", headers=headers).status_code == 204
                 assert any("cobalt fox" in str(request.get("messages", "")) for _, request in Upstream.calls
                            if request.get("model") == "success-native")
                 stored = subprocess.check_output(["docker", "exec", container, "psql", "-U", "bot_rag",
@@ -252,6 +314,8 @@ def main():
                     other_csrf = other.get("/api/csrf").json()
                     assert other.get(f"/api/bot-data/bots/{bot_id}/knowledge").status_code == 404
                     assert other.get(base + f"/turns/{rag_id}/sources").status_code == 404
+                    assert other.get(base + "/turns/latest").status_code == 404
+                    assert other.get(f"/api/bot-data/bots/{bot_id}/memories").status_code == 404
                     assert other.post(f"/api/bot-data/bots/{bot_id}/knowledge/{doc_id}/replace",
                                       headers={other_csrf["headerName"]: other_csrf["token"]},
                                       files={"file": ("intruder.txt", b"Intruder", "text/plain")}).status_code == 404
@@ -274,6 +338,7 @@ def main():
                     "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_documents"], text=True).strip()
                 assert after_bot_delete == "0", after_bot_delete
                 print("PASS: document upload -> embedding -> retrieval -> cited answer and source")
+                print(f"PASS: RAG rerank mode {rerank_mode}")
                 print("PASS: atomic replacement creates a new document ID and invalid citations fail")
                 print("PASS: another user cannot read Bot documents or turn sources")
                 print("PASS: deleting a Bot removes its pgvector documents")

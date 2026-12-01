@@ -3,21 +3,17 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import {
-  Activity, ArrowDown, BookOpen, Bot as BotIcon, Check, CircleHelp, FolderOpen,
-  Clock3, FileText, Globe2, Hash, LogOut, Menu, MessageSquare,
-  Plus, RefreshCw, Search, Send, Settings2, ShieldCheck, Sparkles, X, Zap,
+  Activity, ArrowDown, BookOpen, Bot as BotIcon, Check, FolderOpen,
+  FileText, LogOut, Menu, MessageSquare,
+  Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
 } from '@lucide/vue'
 import { api, apiUrl, login, type Bot, type Conversation, type KnowledgeDocument, type Message,
   type ModelBalance, type ModelSource, type Source, type ToolCall, type User } from './api'
 
-const toolOptions = [
-  { id: 'calculate', label: '精确计算', description: '执行十进制四则运算。', icon: Hash },
-  { id: 'current_time', label: '时区时间', description: '查询 IANA 时区的当前日期与时间。', icon: Clock3 },
-  { id: 'convert_units', label: '单位换算', description: '长度、质量、体积、速度、数据和温度。', icon: Activity },
-  { id: 'date_difference', label: '日期计算', description: '计算两个日期之间的日历天数。', icon: Clock3 },
-  { id: 'web_search', label: '网页搜索', description: '从 Tavily 搜索网页并获取标题、链接和摘要。', icon: Globe2, needsKey: true },
-  { id: 'workspace_file', label: '工作区文件', description: '列目录、读写 UTF-8 文件和创建目录。', icon: FolderOpen },
-] as const
+const toolLabels: Record<string, string> = {
+  current_time: '时区时间', calculate: '精确计算', convert_units: '单位换算',
+  date_difference: '日期计算', web_search: '网页搜索', workspace_file: '工作区文件',
+}
 
 const user = ref<User | null>(null)
 const username = ref('')
@@ -45,22 +41,56 @@ const inspectorTab = ref<'knowledge' | 'settings'>('knowledge')
 const createOpen = ref(false)
 const navOpen = ref(false)
 const inspectorOpen = ref(false)
+const activeView = ref<'overview' | 'chat'>('chat')
 const messagesElement = ref<HTMLElement | null>(null)
 const draft = reactive({
-  name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent', tools: [] as string[],
+  name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent',
 })
 let events: EventSource | null = null
+let monitoredTurn = ''
+let monitorPromise: Promise<void> | null = null
 
 const currentBot = computed(() => bots.value.find(bot => bot.id === selectedBot.value) || null)
 const visibleBots = computed(() => bots.value.filter(bot => bot.name.toLowerCase().includes(botSearch.value.trim().toLowerCase())))
 const visibleConversations = computed(() => conversations.value.filter(conversation =>
   conversation.title.toLowerCase().includes(conversationSearch.value.trim().toLowerCase())))
 const modelOptions = computed(() => modelSources.value.find(source => source.id === draft.modelSource)?.models || [])
+const agentCount = computed(() => bots.value.filter(bot => bot.mode === 'agent').length)
+const chatCount = computed(() => bots.value.length - agentCount.value)
+
+function openBot(botId: string) {
+  if (selectedBot.value !== botId) selectedConversation.value = ''
+  selectedBot.value = botId
+  activeView.value = 'chat'
+  navOpen.value = false
+}
+
+function openKnowledge() {
+  activeView.value = 'chat'
+  inspectorTab.value = 'knowledge'
+  inspectorOpen.value = true
+  navOpen.value = false
+}
+
+function openSettings() {
+  activeView.value = 'chat'
+  inspectorTab.value = 'settings'
+  inspectorOpen.value = true
+  navOpen.value = false
+}
+
+function startNewConversation() {
+  if (!currentBot.value || busy.value) return
+  selectedConversation.value = ''
+  question.value = ''
+  activeView.value = 'chat'
+  navOpen.value = false
+}
 
 function setError(value: unknown) { error.value = value instanceof Error ? value.message : String(value) }
 function scrollToBottom() { void nextTick(() => messagesElement.value?.scrollTo({ top: messagesElement.value.scrollHeight, behavior: 'smooth' })) }
 function renderMarkdown(content: string) { return DOMPurify.sanitize(marked.parse(content) as string) }
-function toolLabel(name: string) { return toolOptions.find(tool => tool.id === name)?.label || name }
+function toolLabel(name: string) { return toolLabels[name] || name }
 
 async function reloadBots() {
   bots.value = await api.bots()
@@ -71,18 +101,27 @@ async function reloadBots() {
 function syncDraft(bot: Bot | null) {
   Object.assign(draft, bot ? {
     name: bot.name, systemPrompt: bot.systemPrompt, defaultModel: bot.defaultModel,
-    modelSource: bot.modelSource, mode: bot.mode, tools: [...bot.tools],
+    modelSource: bot.modelSource, mode: bot.mode,
   } : {
     name: '', systemPrompt: '请准确回答；使用知识库时标注来源。',
     defaultModel: modelSources.value[0]?.models[0] || '', modelSource: modelSources.value[0]?.id || 'account_pool',
-    mode: 'chat', tools: [],
+    mode: 'chat',
   })
 }
 
 async function loadSession() {
   user.value = await api.me()
+    const saved = localStorage.getItem(`bot-selection:${user.value.id}`)
+  let selection: { botId: string; conversationId: string } | null = null
+  try { selection = saved ? JSON.parse(saved) : null } catch { /* ignore invalid local selection */ }
   modelSources.value = await api.sources()
   await reloadBots()
+  if (selection && bots.value.some(bot => bot.id === selection.botId)) {
+    selectedBot.value = selection.botId
+    await loadConversations(selection.botId)
+    if (conversations.value.some(conversation => conversation.id === selection.conversationId))
+      selectedConversation.value = selection.conversationId
+  }
   await loadModelBalance()
 }
 
@@ -103,7 +142,11 @@ async function signIn() {
 
 async function signOut() {
   busy.value = true
-  try { await api.logout(); user.value = null; bots.value = []; selectedBot.value = ''; selectedConversation.value = '' }
+  try {
+    await api.logout()
+    if (user.value) localStorage.removeItem(`bot-selection:${user.value.id}`)
+    user.value = null; bots.value = []; selectedBot.value = ''; selectedConversation.value = ''
+  }
   catch (cause) { setError(cause) }
   finally { busy.value = false }
 }
@@ -116,11 +159,11 @@ async function createBot() {
   if (!draft.name.trim() || !draft.defaultModel) return
   busy.value = true; error.value = ''
   try {
-    const bot = await api.createBot({ ...draft, name: draft.name.trim(), systemPrompt: draft.systemPrompt,
-      tools: draft.mode === 'agent' ? draft.tools : [] })
+    const bot = await api.createBot({ ...draft, name: draft.name.trim(), systemPrompt: draft.systemPrompt })
     createOpen.value = false
     await reloadBots()
     selectedBot.value = bot.id
+    activeView.value = 'chat'
     inspectorTab.value = 'settings'
   } catch (cause) { setError(cause) }
   finally { busy.value = false }
@@ -145,8 +188,7 @@ async function saveBot() {
   if (!selectedBot.value || !draft.name.trim() || !draft.defaultModel) return
   busy.value = true; error.value = ''
   try {
-    const updated = await api.updateBot(selectedBot.value, { ...draft, name: draft.name.trim(),
-      tools: draft.mode === 'agent' ? draft.tools : [] })
+    const updated = await api.updateBot(selectedBot.value, { ...draft, name: draft.name.trim() })
     bots.value = bots.value.map(bot => bot.id === updated.id ? updated : bot)
     syncDraft(updated)
     await loadModelBalance(updated)
@@ -159,8 +201,8 @@ async function loadConversations(botId = selectedBot.value) {
   const result = await api.conversations(botId)
   if (selectedBot.value !== botId) return
   conversations.value = result
-  if (!conversations.value.some(item => item.id === selectedConversation.value))
-    selectedConversation.value = conversations.value[0]?.id || ''
+  if (selectedConversation.value && !conversations.value.some(item => item.id === selectedConversation.value))
+    selectedConversation.value = ''
 }
 
 async function loadDocuments(botId = selectedBot.value) {
@@ -178,6 +220,7 @@ async function createConversation() {
     await loadConversations(botId)
     if (selectedBot.value !== botId) return
     selectedConversation.value = conversation.id
+    activeView.value = 'chat'
     navOpen.value = false
   } catch (cause) { setError(cause) }
   finally { busy.value = false }
@@ -237,45 +280,72 @@ async function showChunk(source: Source) {
 
 async function send() {
   const text = question.value.trim()
-  if (!text || !selectedBot.value || !selectedConversation.value || busy.value) return
+  if (!text || !selectedBot.value || busy.value) return
   const botId = selectedBot.value
-  const conversationId = selectedConversation.value
   busy.value = true; error.value = ''; progress.value = '正在等待模型…'; sources.value = []; toolCalls.value = []
   question.value = ''
+  let conversationId = selectedConversation.value
   try {
+    if (!conversationId) {
+      const conversation = await api.createConversation(botId)
+      conversationId = conversation.id
+      if (selectedBot.value !== botId) return
+      selectedConversation.value = conversationId
+      await loadConversations(botId)
+    }
     const turn = await api.chat(botId, conversationId, text)
     await reloadMessages(botId, conversationId)
-    for (let attempt = 0; attempt < 300; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 500))
-      const state = await api.turn(botId, conversationId, turn.id)
-      if (state.status === 'done' || state.status === 'error') {
-        await reloadMessages(botId, conversationId)
-        const [turnSources, calls] = await Promise.all([
-          api.turnSources(botId, conversationId, turn.id),
-          api.toolCalls(botId, conversationId, turn.id),
-        ])
-        const stillSelected = selectedBot.value === botId && selectedConversation.value === conversationId
-        if (stillSelected) { sources.value = turnSources; toolCalls.value = calls }
-        if (state.status === 'error') throw new Error(state.error || 'Agent 回答失败')
-        if (stillSelected) { progress.value = ''; scrollToBottom() }
-        return
-      }
-    }
-    throw new Error('等待回答超时；稍后刷新会话查看结果')
+    await monitorTurn(botId, conversationId, turn.id)
   } catch (cause) {
     setError(cause)
+    question.value = text
     if (selectedBot.value === botId && selectedConversation.value === conversationId) progress.value = ''
   }
-  finally { busy.value = false }
+  finally { if (!monitoredTurn) busy.value = false }
+}
+
+function monitorTurn(botId: string, conversationId: string, turnId: string): Promise<void> {
+  const key = `${botId}:${conversationId}:${turnId}`
+  if (monitoredTurn === key && monitorPromise) return monitorPromise
+  monitoredTurn = key
+  busy.value = true
+  progress.value = '正在等待模型…'
+  const promise = (async () => {
+    try {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (selectedBot.value !== botId || selectedConversation.value !== conversationId) return
+        const state = await api.turn(botId, conversationId, turnId)
+        if (state.status === 'done' || state.status === 'error') {
+          await reloadMessages(botId, conversationId)
+          const [turnSources, calls] = await Promise.all([
+            api.turnSources(botId, conversationId, turnId),
+            api.toolCalls(botId, conversationId, turnId),
+          ])
+          if (selectedBot.value === botId && selectedConversation.value === conversationId) {
+            sources.value = turnSources; toolCalls.value = calls
+            if (state.status === 'error') setError(new Error(state.error || 'Agent 回答失败'))
+          }
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 500))
+      }
+      if (selectedBot.value === botId && selectedConversation.value === conversationId)
+        setError(new Error('等待回答超时；稍后刷新会话查看结果'))
+    } catch (cause) {
+      if (selectedBot.value === botId && selectedConversation.value === conversationId) setError(cause)
+    } finally {
+      if (monitoredTurn === key) {
+        monitoredTurn = ''; monitorPromise = null
+        busy.value = false; progress.value = ''
+      }
+    }
+  })()
+  monitorPromise = promise
+  return promise
 }
 
 function onComposerKeydown(event: KeyboardEvent) {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void send() }
-}
-
-function suggestedPrompt(value: string) {
-  question.value = value
-  if (!selectedConversation.value) void createConversation()
 }
 
 watch(selectedBot, async botId => {
@@ -284,6 +354,10 @@ watch(selectedBot, async botId => {
   void loadModelBalance(currentBot.value)
   try { await Promise.all([loadConversations(botId), loadDocuments(botId)]) }
   catch (cause) { setError(cause) }
+})
+
+watch([selectedBot, selectedConversation], ([botId, conversationId]) => {
+  if (user.value) localStorage.setItem(`bot-selection:${user.value.id}`, JSON.stringify({ botId, conversationId }))
 })
 
 watch(() => draft.modelSource, source => {
@@ -301,6 +375,20 @@ watch(selectedConversation, async conversationId => {
   events.addEventListener('history', () => {
     void Promise.all([reloadMessages(botId, conversationId), loadConversations(botId)]).then(scrollToBottom).catch(setError)
   })
+  try {
+    const latest = await api.latestTurn(botId, conversationId)
+    if (selectedBot.value !== botId || selectedConversation.value !== conversationId || !latest) return
+    if (latest.status === 'queued' || latest.status === 'running') void monitorTurn(botId, conversationId, latest.id)
+    else if (latest.status === 'done') {
+      const [turnSources, calls] = await Promise.all([
+        api.turnSources(botId, conversationId, latest.id),
+        api.toolCalls(botId, conversationId, latest.id),
+      ])
+      if (selectedBot.value === botId && selectedConversation.value === conversationId) {
+        sources.value = turnSources; toolCalls.value = calls
+      }
+    }
+  } catch (cause) { setError(cause) }
 })
 
 async function reloadMessages(botId = selectedBot.value, conversationId = selectedConversation.value) {
@@ -332,10 +420,14 @@ onBeforeUnmount(() => events?.close())
     </form>
   </main>
 
-  <div v-else class="workspace">
+  <div v-else class="workspace" :class="{ 'overview-layout': activeView === 'overview' }">
     <header class="topbar">
       <button class="icon-button mobile-only" aria-label="打开导航" title="打开导航" @click="navOpen = true"><Menu :size="18" /></button>
-      <div class="topbar-brand"><div class="brand-mark small"><BotIcon :size="17" /></div><strong>Bot Studio</strong></div>
+      <div class="topbar-brand"><div class="brand-mark small"><BotIcon :size="17" /></div><span class="brand-copy"><strong>Bot Studio</strong><small>YOUR WORKSPACE</small></span></div>
+      <nav class="topbar-nav" aria-label="主导航">
+        <button :class="{ active: activeView === 'chat' }" @click="activeView = 'chat'">对话</button>
+        <button :class="{ active: activeView === 'overview' }" @click="activeView = 'overview'">工作区</button>
+      </nav>
       <div class="topbar-right">
         <div class="user-menu"><span class="avatar">{{ user.username.slice(0, 1).toUpperCase() }}</span><span class="username">{{ user.username }}</span><span class="role-label">{{ user.role }}</span></div>
         <button class="icon-button" title="退出登录" aria-label="退出登录" :disabled="busy" @click="signOut"><LogOut :size="17" /></button>
@@ -344,12 +436,17 @@ onBeforeUnmount(() => events?.close())
 
     <aside class="sidebar" :class="{ 'drawer-open': navOpen }">
       <div class="sidebar-mobile-head"><strong>工作区</strong><button class="icon-button" aria-label="关闭导航" @click="navOpen = false"><X :size="18" /></button></div>
-      <div class="sidebar-section-head"><span>我的 Bots</span><span class="count">{{ bots.length }}</span></div>
-      <button class="new-bot-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button>
+      <button class="new-bot-button new-conversation-button" :disabled="!currentBot || busy" @click="startNewConversation"><Plus :size="16" /> 新会话</button>
+      <nav class="sidebar-main-nav" aria-label="工作区导航">
+        <button @click="openSettings"><Settings2 :size="17" /> Bot 设置</button>
+        <button @click="openKnowledge"><FolderOpen :size="17" /> 文档知识库</button>
+        <button :class="{ active: activeView === 'overview' }" @click="activeView = 'overview'; navOpen = false"><BookOpen :size="17" /> 更多 Bot</button>
+      </nav>
+      <div class="sidebar-section-head bot-section-heading"><span>工作区 · 我的 Bots</span><button class="small-icon-button" type="button" aria-label="新建 Bot" title="新建 Bot" @click="startCreateBot"><Plus :size="15" /></button></div>
       <label class="search-field"><Search :size="15" /><input v-model="botSearch" placeholder="搜索 Bot"></label>
       <div class="bot-list">
         <div v-for="bot in visibleBots" :key="bot.id" class="sidebar-row">
-          <button class="bot-entry" :class="{ active: selectedBot === bot.id }" @click="selectedBot = bot.id; navOpen = false">
+          <button class="bot-entry" :class="{ active: selectedBot === bot.id && activeView === 'chat' }" @click="openBot(bot.id)">
             <span class="bot-avatar" :class="bot.mode"><BotIcon :size="17" /></span>
             <span class="bot-entry-copy"><strong>{{ bot.name }}</strong><small>{{ bot.mode === 'agent' ? 'Agent' : '聊天' }}<span>·</span>{{ bot.defaultModel }}</small></span>
             <span class="active-dot" v-if="selectedBot === bot.id"></span>
@@ -359,11 +456,11 @@ onBeforeUnmount(() => events?.close())
         <div v-if="!visibleBots.length" class="list-empty">{{ bots.length ? '没有匹配的 Bot' : '还没有 Bot' }}</div>
       </div>
       <div class="sidebar-rule"></div>
-      <div class="sidebar-section-head conversation-heading"><span>最近会话</span><button class="small-icon-button" :disabled="!selectedBot || busy" aria-label="新建会话" title="新建会话" @click="createConversation"><Plus :size="16" /></button></div>
+      <div class="sidebar-section-head conversation-heading"><span>会话记录</span><button class="small-icon-button" :disabled="!selectedBot || busy" aria-label="新建会话" title="新建会话" @click="startNewConversation"><Plus :size="16" /></button></div>
       <label class="search-field conversation-search"><Search :size="15" /><input v-model="conversationSearch" placeholder="搜索会话"></label>
       <div class="conversation-list">
         <div v-for="conversation in visibleConversations" :key="conversation.id" class="sidebar-row">
-          <button class="conversation-entry" :class="{ active: selectedConversation === conversation.id }" @click="selectedConversation = conversation.id; navOpen = false">
+          <button class="conversation-entry" :class="{ active: selectedConversation === conversation.id && activeView === 'chat' }" @click="selectedConversation = conversation.id; activeView = 'chat'; navOpen = false">
             <MessageSquare :size="15" /><span>{{ conversation.title || '新对话' }}</span>
           </button>
           <button class="sidebar-delete" type="button" :disabled="busy" :aria-label="`删除会话 ${conversation.title || '新对话'}`" title="删除会话" @click="removeConversation(conversation)"><X :size="14" /></button>
@@ -371,9 +468,28 @@ onBeforeUnmount(() => events?.close())
         <div v-if="selectedBot && !visibleConversations.length" class="list-empty">暂无会话</div>
         <div v-if="!selectedBot" class="list-empty">先选择一个 Bot</div>
       </div>
+      <div class="sidebar-account"><span class="avatar">{{ user.username.slice(0, 1).toUpperCase() }}</span><span>{{ user.username }}</span><button class="small-icon-button" title="退出登录" aria-label="退出登录" :disabled="busy" @click="signOut"><LogOut :size="15" /></button></div>
     </aside>
 
-    <main class="chat-area">
+    <main v-if="activeView === 'overview'" class="overview-area">
+      <div class="overview-content">
+        <div class="overview-eyebrow">YOUR WORKSPACE</div>
+        <div class="overview-heading"><div><h1>我的工作区</h1><p>选择一个 Bot，继续你的对话。</p></div><button class="overview-create" @click="startCreateBot"><Plus :size="17" /> 新建 Bot</button></div>
+        <section class="overview-stats" aria-label="工作区概况">
+          <div class="stat-card"><span class="stat-icon"><BotIcon :size="20" /></span><small>Bot 总数</small><strong>{{ bots.length }}</strong></div>
+          <div class="stat-card"><span class="stat-icon"><Zap :size="20" /></span><small>Agent Bot</small><strong>{{ agentCount }}</strong></div>
+          <div class="stat-card"><span class="stat-icon"><MessageSquare :size="20" /></span><small>聊天 Bot</small><strong>{{ chatCount }}</strong></div>
+          <div class="stat-card"><span class="stat-icon"><BookOpen :size="20" /></span><small>当前知识文档</small><strong>{{ documents.length }}</strong></div>
+        </section>
+        <div class="overview-section-heading"><div><span class="overview-eyebrow">BOTS</span><h2>选择 Bot</h2></div><span>{{ bots.length }} 个 Bot</span></div>
+        <div v-if="bots.length" class="overview-bot-grid">
+          <button v-for="bot in bots" :key="bot.id" class="overview-bot-card" @click="openBot(bot.id)"><span class="overview-card-icon"><component :is="bot.mode === 'agent' ? Sparkles : BotIcon" :size="22" /></span><strong>{{ bot.name }}</strong><small>{{ bot.mode === 'agent' ? 'Agent · 可调用工具' : '纯聊天' }}</small><span class="overview-card-bottom"><span>{{ bot.defaultModel }}</span><ArrowDown :size="16" /></span></button>
+        </div>
+        <div v-else class="overview-empty"><BotIcon :size="28" /><h2>从第一个 Bot 开始</h2><p>创建 Bot 后，就可以配置模型并开始对话。</p><button class="primary-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button></div>
+      </div>
+    </main>
+
+    <main v-else class="chat-area" :class="{ 'is-empty-chat': currentBot && (!selectedConversation || !messages.length) && !busy }">
       <div class="chat-header">
         <div class="chat-title-wrap">
           <div class="chat-bot-mark"><BotIcon :size="19" /></div>
@@ -389,16 +505,11 @@ onBeforeUnmount(() => events?.close())
         </div>
       </div>
 
-      <template v-if="selectedConversation">
+      <template v-if="currentBot">
         <div ref="messagesElement" class="messages-scroll">
-          <div v-if="!messages.length && !busy" class="welcome-state">
-            <div class="welcome-icon"><Sparkles :size="24" /></div>
-            <h1>{{ currentBot?.name || '开始一段新对话' }}</h1>
-            <div class="suggestion-list">
-              <button @click="suggestedPrompt('总结一下当前知识库中的重点')"><BookOpen :size="16" /><span><strong>总结知识库</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
-              <button @click="suggestedPrompt('帮我把 18 摄氏度换算成华氏度')"><Activity :size="16" /><span><strong>单位换算</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
-              <button @click="suggestedPrompt('搜索 LangGraph 最近的稳定版本和发布说明')"><Globe2 :size="16" /><span><strong>网页搜索</strong></span><ArrowDown :size="15" class="suggest-arrow" /></button>
-            </div>
+          <div v-if="(!selectedConversation || !messages.length) && !busy" class="welcome-state">
+            <h1><Sparkles :size="28" /> 从这里开始</h1>
+            <p>{{ currentBot.name }} 已准备好，输入问题或任务。</p>
           </div>
           <div v-else class="message-list">
             <article v-for="(message, index) in messages" :key="message.id" class="message-row" :class="message.role">
@@ -422,17 +533,19 @@ onBeforeUnmount(() => events?.close())
           </div>
         </div>
         <div class="composer-wrap">
+          <div class="composer-meta"><button @click="openKnowledge"><FolderOpen :size="15" /> {{ currentBot.name }}</button><button @click="openSettings"><Sparkles :size="15" /> {{ currentBot.mode === 'agent' ? 'Agent 模式' : '标准模式' }}</button></div>
           <form class="composer" @submit.prevent="send">
-            <textarea v-model="question" :disabled="busy" rows="1" placeholder="给 Bot 发送消息…" @keydown="onComposerKeydown"></textarea>
-            <div class="composer-toolbar"><div class="composer-context"><span v-if="currentBot?.mode === 'agent'"><Zap :size="13" /> Agent</span><span v-if="documents.length"><BookOpen :size="13" /> {{ documents.length }} 份知识文档</span><span v-if="!currentBot?.tools.length && currentBot?.mode === 'agent'"><CircleHelp :size="13" /> 尚未启用工具</span></div><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><Send :size="16" /></button></div>
+            <textarea v-model="question" :disabled="busy" rows="1" placeholder="描述你想完成的任务，或直接开始对话…" @keydown="onComposerKeydown"></textarea>
+            <div class="composer-toolbar"><div class="composer-context"><button type="button" class="composer-tool-button" title="打开文档知识库" @click="openKnowledge"><Plus :size="16" /></button><button type="button" class="composer-text-button" @click="openKnowledge"><BookOpen :size="13" /> 工作区文档{{ documents.length ? ` · ${documents.length}` : '' }}</button></div><div class="composer-end"><button type="button" class="composer-text-button" @click="openSettings">{{ currentBot.defaultModel }} <Settings2 :size="13" /></button><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><ArrowDown :size="18" /></button></div></div>
           </form>
         </div>
       </template>
       <div v-else class="no-conversation"><div class="empty-orbit"><MessageSquare :size="24" /></div><h2>{{ currentBot ? '还没有打开的会话' : '先选择一个 Bot' }}</h2><button v-if="currentBot" class="primary-button" @click="createConversation"><Plus :size="16" /> 新建会话</button><button v-else class="primary-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button></div>
     </main>
 
-    <aside class="inspector" :class="{ 'drawer-open': inspectorOpen }">
+    <aside v-if="activeView === 'chat'" class="inspector" :class="{ 'drawer-open': inspectorOpen }">
       <div class="inspector-mobile-head"><strong>{{ inspectorTab === 'knowledge' ? '知识库' : 'Bot 设置' }}</strong><button class="icon-button" aria-label="关闭详情" @click="inspectorOpen = false"><X :size="18" /></button></div>
+      <button class="inspector-close" type="button" title="关闭侧栏" aria-label="关闭侧栏" @click="inspectorOpen = false"><X :size="17" /></button>
       <div class="inspector-tabs"><button :class="{ active: inspectorTab === 'knowledge' }" @click="inspectorTab = 'knowledge'"><BookOpen :size="15" /> 知识库</button><button :class="{ active: inspectorTab === 'settings' }" @click="inspectorTab = 'settings'"><Settings2 :size="15" /> Bot 设置</button></div>
       <template v-if="inspectorTab === 'knowledge'">
         <div class="panel-heading"><div><h2>知识库</h2></div><span class="count-pill">{{ documents.length }}</span></div>
@@ -455,12 +568,8 @@ onBeforeUnmount(() => events?.close())
           <label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label>
           <label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label>
           <div class="field-label">运行模式</div>
-          <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'; draft.tools = []"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+          <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
           <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000" placeholder="为这个 Bot 设定稳定的行为规则"></textarea></label>
-          <div v-if="draft.mode === 'agent'" class="tool-picker"><div class="tool-picker-heading"><strong>可用工具</strong><span>{{ draft.tools.length }} / {{ toolOptions.length }}</span></div>
-            <label v-for="tool in toolOptions" :key="tool.id" class="tool-choice" :class="{ checked: draft.tools.includes(tool.id) }"><input v-model="draft.tools" type="checkbox" :value="tool.id"><span class="tool-choice-icon"><component :is="tool.icon" :size="16" /></span><span class="tool-choice-copy"><strong>{{ tool.label }}</strong><small v-if="'needsKey' in tool" class="key-hint">需要搜索服务密钥</small></span><span class="check-indicator"><Check v-if="draft.tools.includes(tool.id)" :size="12" /></span></label>
-          </div>
-          <div v-if="draft.mode === 'chat'" class="chat-mode-note"><MessageSquare :size="15" /> 纯聊天</div>
           <button class="primary-button save-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Check :size="16" /> 保存设置</button>
         </form>
         <div v-else class="empty-panel settings-empty"><Settings2 :size="21" /><strong>选择一个 Bot</strong></div>
@@ -475,9 +584,8 @@ onBeforeUnmount(() => events?.close())
         <header><div><div class="dialog-icon"><BotIcon :size="19" /></div><h2 id="create-bot-title">新建 Bot</h2></div><button type="button" class="icon-button" aria-label="关闭" @click="createOpen = false"><X :size="18" /></button></header>
         <label>名称<input v-model="draft.name" autofocus maxlength="60" placeholder="例如：研究助手" required></label>
         <div class="form-row"><label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label><label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label></div>
-        <div class="field-label">运行模式</div><div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'; draft.tools = []"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+        <div class="field-label">运行模式</div><div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
         <label>系统提示词<textarea v-model="draft.systemPrompt" rows="4" maxlength="32000"></textarea></label>
-        <div v-if="draft.mode === 'agent'" class="create-tools"><label v-for="tool in toolOptions" :key="tool.id"><input v-model="draft.tools" type="checkbox" :value="tool.id"><span>{{ tool.label }}</span></label></div>
         <footer><button type="button" class="secondary-button" @click="createOpen = false">取消</button><button class="primary-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Plus :size="15" /> 创建 Bot</button></footer>
       </form>
     </div>

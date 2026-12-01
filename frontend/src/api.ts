@@ -51,6 +51,7 @@ export const api = {
   messages: (bot: string, conv: string) => request<Message[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/messages`),
   chat: (bot: string, conv: string, text: string) => request<Turn>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/chat`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text,requestId:crypto.randomUUID()}) }),
   turn: (bot: string, conv: string, turn: string) => request<Turn>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}`),
+  latestTurn: (bot: string, conv: string) => request<Turn | undefined>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/latest`),
   turnSources: (bot: string, conv: string, turn: string) => request<Source[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/sources`),
   toolCalls: (bot: string, conv: string, turn: string) => request<ToolCall[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/tools`),
   documents: (bot: string) => request<KnowledgeDocument[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/knowledge`),

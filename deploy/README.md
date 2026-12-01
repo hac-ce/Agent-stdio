@@ -21,6 +21,18 @@ docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml ps
 
 默认访问 `http://127.0.0.1:8088/`。首次启动的来源目录和网关路由是空的，登录可用但尚不能创建可调用模型的 Bot。登录后通过 `GET /api/me` 获取用户 ID，把它写入 `deploy/config/model-sources.json` 的顶层键和 `deploy/config/gateway.json` 的 `ownerUserId`。配置结构参照 `spring-bot/model-sources.example.json` 与 `spring-gateway/gateway.example.json`。容器部署时来源目录的 `baseUrl` 改为 `http://spring-gateway:18200/v1`。供应商使用真实 HTTPS URL 和模型名，启用的供应商 API key 放在 `deploy/deploy.env`。两份 JSON 的模型名必须一致；服务按请求重新读取文件，修改后无需重建镜像。
 
+## 可选的 RAG Cross-Encoder 重排
+
+默认 `RAG_RERANK_MODE=bm25`。要启用 Cross-Encoder，先在 `model_cache` 数据卷预下载模型（约数百 MB），确认成功后把 `deploy/deploy.env` 中的 `RAG_RERANK_MODE` 改为 `cross_encoder` 并重新创建 Spring Bot。聊天请求只使用本地缓存；模型未就绪时会回退 BM25。
+
+```powershell
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml run --rm --no-deps langgraph-agent python -c "from fastembed.rerank.cross_encoder import TextCrossEncoder; TextCrossEncoder('BAAI/bge-reranker-v2-m3-int8', cache_dir='/models/.cache/fastembed', threads=4)"
+# 编辑 deploy/deploy.env，将 RAG_RERANK_MODE 设为 cross_encoder
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml up -d --force-recreate spring-bot
+```
+
+固定 24 题离线评测中，前五证据从默认规则模拟的 19 题增至 22 题；生产 SQL 词面候选与评测中的 BM25 候选不同，且该数字不代表答案正确率。实验细节见 `docs/RAG_EVALUATION.md`。
+
 ## Windows 桌面客户端
 
 Tauri 桌面客户端复用 Vue 前端，并连接当前机器上 Compose 启动的服务。它本身不捆绑 Java、LangGraph、PostgreSQL 或模型服务，因此先启动上面的 Docker Compose，再启动桌面程序。默认 API 地址为 `http://127.0.0.1:8088`。Compose 默认设置 `SameSite=None` 和 `Secure` Cookie，允许桌面 WebView 携带登录会话；服务仍只绑定回环地址。

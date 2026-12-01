@@ -57,9 +57,10 @@ public class BotDataService {
     public Bot createBot(Authentication auth, BotInput input) {
         validateBot(input);
         String mode = normalizedMode(input);
-        List<String> tools = normalizedTools(input);
+        List<String> requestedTools = normalizedTools(input);
         String source = normalizedSource(input);
-        validateModeAndTools(mode, tools);
+        validateModeAndTools(mode, requestedTools);
+        List<String> tools = toolsForMode(mode);
         validateSource(source);
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
@@ -85,9 +86,10 @@ public class BotDataService {
         try (Connection db = open(auth)) {
             Bot existing = requireBot(db, id);
             String mode = input.mode() == null ? existing.mode() : input.mode();
-            List<String> tools = input.tools() == null ? existing.tools() : input.tools();
+            List<String> requestedTools = input.tools() == null ? List.of() : input.tools();
             String source = input.modelSource() == null ? existing.modelSource() : input.modelSource();
-            validateModeAndTools(mode, tools);
+            validateModeAndTools(mode, requestedTools);
+            List<String> tools = toolsForMode(mode);
             validateSource(source);
             try (var update = db.prepareStatement(
                     "UPDATE bots SET name=?,system_prompt=?,default_model=?,mode=?,tools_json=?,updated_at=?,model_source=? WHERE id=?")) {
@@ -122,13 +124,17 @@ public class BotDataService {
                      var messages = db.prepareStatement("DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)");
                      var sources = db.prepareStatement("DELETE FROM turn_sources WHERE turn_id IN (SELECT id FROM chat_turns WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?))");
                      var conversations = db.prepareStatement("DELETE FROM conversations WHERE bot_id=?");
+                     var summaries = db.prepareStatement("DELETE FROM conversation_summaries WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)");
+                     var memories = db.prepareStatement("DELETE FROM bot_memories WHERE bot_id=?");
                      var bot = db.prepareStatement("DELETE FROM bots WHERE id=?")) {
                     sources.setString(1, id); sources.executeUpdate();
                     toolCalls.setString(1, id); toolCalls.executeUpdate();
                     turns.setString(1, id); turns.executeUpdate();
                     requests.setString(1, id); requests.executeUpdate();
                     messages.setString(1, id); messages.executeUpdate();
+                    summaries.setString(1,id);summaries.executeUpdate();
                     conversations.setString(1, id); conversations.executeUpdate();
+                    memories.setString(1, id); memories.executeUpdate();
                     bot.setString(1, id); bot.executeUpdate();
                 }
                 db.commit();
@@ -183,12 +189,16 @@ public class BotDataService {
                  var turns = db.prepareStatement("DELETE FROM chat_turns WHERE conversation_id=?");
                  var requests = db.prepareStatement("DELETE FROM chat_requests WHERE conversation_id=?");
                  var messages = db.prepareStatement("DELETE FROM messages WHERE conversation_id=?");
+                 var summary = db.prepareStatement("DELETE FROM conversation_summaries WHERE conversation_id=?");
+                 var linkedMemories = db.prepareStatement("DELETE FROM bot_memories WHERE source_conversation_id=?");
                  var conversation = db.prepareStatement("DELETE FROM conversations WHERE id=? AND bot_id=?")) {
                 toolCalls.setString(1, conversationId); toolCalls.executeUpdate();
                 sources.setString(1, conversationId); sources.executeUpdate();
                 turns.setString(1, conversationId); turns.executeUpdate();
                 requests.setString(1, conversationId); requests.executeUpdate();
                 messages.setString(1, conversationId); messages.executeUpdate();
+                summary.setString(1,conversationId);summary.executeUpdate();
+                linkedMemories.setString(1,conversationId);linkedMemories.executeUpdate();
                 conversation.setString(1, conversationId); conversation.setString(2, botId); conversation.executeUpdate();
                 db.commit();
             } catch (SQLException e) { db.rollback(); throw e; }
@@ -220,14 +230,7 @@ public class BotDataService {
             try {
                 Bot bot = requireBot(db, botId);
                 Conversation conversation = requireConversation(db, botId, conversationId);
-                // A process exit cannot leave this conversation blocked forever.
-                try (var stale = db.prepareStatement("UPDATE chat_turns SET status='error',error='Chat execution timed out',finished_at=? WHERE conversation_id=? AND status IN ('queued','running') AND COALESCE(started_at,created_at)<?")) {
-                    long now = System.currentTimeMillis();
-                    stale.setLong(1, now);
-                    stale.setString(2, conversationId);
-                    stale.setLong(3, now - 300_000);
-                    stale.executeUpdate();
-                }
+                expireStaleTurns(db, conversationId);
                 try (var query = db.prepareStatement("SELECT message_id,content FROM chat_requests WHERE conversation_id=? AND request_id=?")) {
                     query.setString(1, conversationId); query.setString(2, requestId);
                     try (var rows = query.executeQuery()) {
@@ -278,29 +281,101 @@ public class BotDataService {
 
     private String contextSnapshot(Connection db, Bot bot, Conversation conversation, String conversationId) throws SQLException {
         List<ContextMessage> recent = new ArrayList<>();
-        int characters = 0;
-        try (var query = db.prepareStatement("SELECT role,content FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 20")) {
+        int tokenEstimate = (bot.systemPrompt().getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 2) / 3;
+        long oldestIncluded = Long.MAX_VALUE;
+        try (var query = db.prepareStatement("SELECT id,role,content FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT 20")) {
             query.setString(1, conversationId);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
-                    String role = rows.getString(1), content = rows.getString(2);
-                    if (characters + content.length() > 100_000 && !recent.isEmpty()) break;
+                    String role = rows.getString(2), content = rows.getString(3);
+                    int cost = (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 2) / 3 + 8;
+                    if (tokenEstimate + cost > 10_000 && !recent.isEmpty()) break;
                     recent.add(new ContextMessage(role, content));
-                    characters += content.length();
+                    tokenEstimate += cost;
+                    oldestIncluded = rows.getLong(1);
                 }
             }
         }
         Collections.reverse(recent);
+        String summary = updateExtractiveSummary(db, conversationId, oldestIncluded);
         String model = conversation.model().isBlank() ? bot.defaultModel() : conversation.model();
         try {
             return json.writeValueAsString(new ContextSnapshot(bot.id(), conversationId, model, bot.systemPrompt(), recent,
-                    bot.mode(), bot.tools(), bot.modelSource()));
+                    bot.mode(), toolsForMode(bot.mode()), bot.modelSource(),summary));
         } catch (JsonProcessingException e) { throw new SQLException("Cannot serialize chat context", e); }
+    }
+
+    /** Compact older history without inventing facts: each line is a bounded verbatim message excerpt. */
+    private static String updateExtractiveSummary(Connection db,String conversationId,long oldestIncluded) throws SQLException {
+        long covered=0;String summary="";
+        try(var query=db.prepareStatement("SELECT covered_message_id,summary FROM conversation_summaries WHERE conversation_id=?")) {
+            query.setString(1,conversationId);
+            try(var rows=query.executeQuery()) {
+                if(rows.next()) { covered=rows.getLong(1);summary=rows.getString(2); }
+            }
+        }
+        if(oldestIncluded==Long.MAX_VALUE) return summary;
+        StringBuilder next=new StringBuilder(summary);
+        long last=covered;
+        try(var query=db.prepareStatement("SELECT id,role,content FROM messages WHERE conversation_id=? AND id>? AND id<? ORDER BY id LIMIT 200")) {
+            query.setString(1,conversationId);query.setLong(2,covered);query.setLong(3,oldestIncluded);
+            try(var rows=query.executeQuery()) {
+                while(rows.next()) {
+                    last=rows.getLong(1);
+                    String content=rows.getString(3).replaceAll("\\s+"," ").trim();
+                    next.append(rows.getString(2)).append(" #").append(last).append(": ")
+                            .append(content,0,Math.min(content.length(),240)).append('\n');
+                }
+            }
+        }
+        if(last==covered) return summary;
+        String compacted=next.length()>4000?next.substring(next.length()-4000):next.toString();
+        try(var upsert=db.prepareStatement("INSERT INTO conversation_summaries(conversation_id,covered_message_id,summary,updated_at) VALUES(?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET covered_message_id=excluded.covered_message_id,summary=excluded.summary,updated_at=excluded.updated_at")) {
+            upsert.setString(1,conversationId);upsert.setLong(2,last);upsert.setString(3,compacted);
+            upsert.setLong(4,System.currentTimeMillis());upsert.executeUpdate();
+        }
+        return compacted;
+    }
+
+    public record ConversationSummary(long coveredMessageId,String content,long updatedAt) {}
+
+    public ConversationSummary summary(Authentication auth,String botId,String conversationId) {
+        try(Connection db=open(auth);var query=db.prepareStatement(
+                "SELECT covered_message_id,summary,updated_at FROM conversation_summaries WHERE conversation_id=?")) {
+            requireConversation(db,botId,conversationId);
+            query.setString(1,conversationId);
+            try(var rows=query.executeQuery()) {
+                return rows.next()?new ConversationSummary(rows.getLong(1),rows.getString(2),rows.getLong(3)):null;
+            }
+        } catch(SQLException e) { throw unavailable(e); }
+    }
+
+    public void clearSummary(Authentication auth,String botId,String conversationId) {
+        try(Connection db=open(auth);var delete=db.prepareStatement(
+                "DELETE FROM conversation_summaries WHERE conversation_id=?")) {
+            requireConversation(db,botId,conversationId);
+            delete.setString(1,conversationId);delete.executeUpdate();
+        } catch(SQLException e) { throw unavailable(e); }
+    }
+
+    public ConversationSummary rebuildSummary(Authentication auth,String botId,String conversationId) {
+        try(Connection db=open(auth)) {
+            Bot bot=requireBot(db,botId);
+            Conversation conversation=requireConversation(db,botId,conversationId);
+            db.setAutoCommit(false);
+            try(var delete=db.prepareStatement("DELETE FROM conversation_summaries WHERE conversation_id=?")) {
+                delete.setString(1,conversationId);delete.executeUpdate();
+                contextSnapshot(db,bot,conversation,conversationId);
+                db.commit();
+            } catch(SQLException | RuntimeException e) { db.rollback();throw e; }
+        } catch(SQLException e) { throw unavailable(e); }
+        return summary(auth,botId,conversationId);
     }
 
     public ChatTurn turn(Authentication auth, String botId, String conversationId, String turnId) {
         try (Connection db = open(auth)) {
             requireConversation(db, botId, conversationId);
+            expireStaleTurns(db, conversationId);
             try (var query = db.prepareStatement("SELECT id,conversation_id,user_message_id,status,assistant_message_id,error,created_at,started_at,finished_at FROM chat_turns WHERE id=? AND conversation_id=?")) {
                 query.setString(1, turnId); query.setString(2, conversationId);
                 try (var rows = query.executeQuery()) {
@@ -309,6 +384,30 @@ public class BotDataService {
                 }
             }
         } catch (SQLException e) { throw unavailable(e); }
+    }
+
+    public ChatTurn latestTurn(Authentication auth, String botId, String conversationId) {
+        try (Connection db = open(auth)) {
+            requireConversation(db, botId, conversationId);
+            expireStaleTurns(db, conversationId);
+            try (var query = db.prepareStatement("SELECT id,conversation_id,user_message_id,status,assistant_message_id,error,created_at,started_at,finished_at FROM chat_turns WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1")) {
+                query.setString(1, conversationId);
+                try (var rows = query.executeQuery()) {
+                    return rows.next() ? turn(rows) : null;
+                }
+            }
+        } catch (SQLException e) { throw unavailable(e); }
+    }
+
+    private static void expireStaleTurns(Connection db, String conversationId) throws SQLException {
+        // Read requests also recover a turn abandoned by a process exit.
+        try (var stale = db.prepareStatement("UPDATE chat_turns SET status='error',error='Chat execution timed out',finished_at=? WHERE conversation_id=? AND status IN ('queued','running') AND COALESCE(started_at,created_at)<?")) {
+            long now = System.currentTimeMillis();
+            stale.setLong(1, now);
+            stale.setString(2, conversationId);
+            stale.setLong(3, now - 300_000);
+            stale.executeUpdate();
+        }
     }
 
     public List<ToolCall> toolCalls(Authentication auth, String botId, String conversationId, String turnId) {
@@ -541,6 +640,10 @@ public class BotDataService {
         return input.tools() == null ? List.of() : input.tools();
     }
 
+    private static List<String> toolsForMode(String mode) {
+        return mode.equals("agent") ? SUPPORTED_TOOLS : List.of();
+    }
+
     private static String normalizedSource(BotInput input) {
         return input.modelSource() == null ? "account_pool" : input.modelSource();
     }
@@ -590,11 +693,12 @@ public class BotDataService {
     public record Message(long id, String conversationId, String role, String content, long createdAt) {}
     public record ContextMessage(String role, String content) {}
     public record ContextSnapshot(String botId, String conversationId, String model, String systemPrompt,
-                                  List<ContextMessage> messages, String mode, List<String> tools, String modelSource) {
+                                  List<ContextMessage> messages, String mode, List<String> tools, String modelSource, String summary) {
         public ContextSnapshot {
             mode = mode == null ? "chat" : mode;
             tools = tools == null ? List.of() : List.copyOf(tools);
             modelSource = modelSource == null ? "account_pool" : modelSource;
+            summary = summary == null ? "" : summary;
         }
     }
     public record ToolCall(long id, String turnId, String name, boolean ok, long createdAt) {}

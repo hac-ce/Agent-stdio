@@ -8,4 +8,5 @@ python-docx>=1.1,<2
 fastembed>=0.9,<1
 langchain-text-splitters>=1.2,<2
 markdown-it-py>=4,<5
+rank-bm25>=0.2.2,<1
 tzdata>=2025.2,<2027
