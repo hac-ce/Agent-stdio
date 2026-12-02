@@ -2,6 +2,8 @@
 
 `compose.deploy.yaml` 构建 Vue/Nginx、Spring Bot、LangGraph Agent、Spring Gateway，并启动独立 PostgreSQL。只有 Nginx 端口映射到宿主机；Nginx 把 `/api/`、`/login`、`/logout` 代理到 Spring Bot，对 SSE 事件关闭缓冲。浏览器使用同一来源的 Cookie 与 CSRF。容器内服务通过 Compose DNS 互访；允许的内部主机名由精确匹配的环境变量指定，本机开发默认仍只允许回环地址。
 
+网关默认启用 Redis 滚动窗口限流。新增或升级部署前在 `deploy/deploy.env` 设置随机 `GATEWAY_REDIS_PASSWORD`；Compose 启动只对内部网络开放的 `gateway-redis`，启用 AOF 和独立数据卷。网关通过 Reactive Redis 执行 Lua，将当前 Key 的过期记录清理、数量判断和请求登记原子化；超额返回 429 与 `Retry-After`，Redis 故障返回 503，不自动降级为放行。更多说明和双实例压测见 [网关限流与压测](../docs/GATEWAY_REDIS_LOAD.md)。
+
 首次部署创建配置文件。已有文件不要覆盖：
 
 ```powershell
@@ -11,7 +13,7 @@ if (-not (Test-Path .\deploy\config\model-sources.json)) { Copy-Item .\deploy\co
 if (-not (Test-Path .\deploy\config\gateway.json)) { Copy-Item .\deploy\config\gateway.example.json .\deploy\config\gateway.json }
 ```
 
-编辑 `deploy/deploy.env`，设置管理员密码、随机 `AGENT_SERVICE_TOKEN`、`BOT_GATEWAY_KEY`、`RAG_PG_PASSWORD`。管理员密码至少 12 字符。若要启用 Agent 的网页搜索工具，设置 `TAVILY_API_KEY`；未配置时该工具会向模型返回未配置提示。若要从其他机器访问，将 `PUBLIC_BIND_IP` 改为服务器监听地址；公网使用时在 Nginx 前配置 HTTPS/TLS。现有本机 `.env` 不参与此部署。
+编辑 `deploy/deploy.env`，设置管理员密码、随机 `AGENT_SERVICE_TOKEN`、`BOT_GATEWAY_KEY`、`RAG_PG_PASSWORD`。管理员密码至少 12 字符。若要启用基于 LangChain Tavily 集成的网页搜索，设置 `TAVILY_API_KEY`；未配置时不会向模型开放搜索工具。Agent 模式下发送“记住：...”可保存当前用户明确指定的信息，并在同一 Bot 的后续会话中读取；右侧“记忆”面板支持查看、手动添加和删除。若要从其他机器访问，将 `PUBLIC_BIND_IP` 改为服务器监听地址；公网使用时在 Nginx 前配置 HTTPS/TLS。现有本机 `.env` 不参与此部署。
 
 ```powershell
 docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml config --quiet

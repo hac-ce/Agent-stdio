@@ -44,18 +44,21 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         has_tool_result = any(message.get("role") == "tool" for message in request["messages"])
+        latest_user = next((message for message in reversed(request["messages"])
+                            if message.get("role") == "user"), {})
+        wants_memory = str(latest_user.get("content", "")).startswith("记住：")
         has_rag = any("cobalt fox" in str(message.get("content", "")).lower() for message in request["messages"])
         invalid_citation = any("invalid citation test" in str(message.get("content", "")).lower()
                                for message in request["messages"] if message.get("role") == "user")
         if invalid_citation:
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Unsupported [来源9]."}, "finish_reason": "stop"}]}]
-        elif has_rag:
+        elif has_rag and not wants_memory:
             chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": "The mascot is cobalt fox [来源1]."}, "finish_reason": "stop"}]}]
         elif request.get("tools") and not has_tool_result:
             offered = {item["function"]["name"] for item in request["tools"]}
             wants_conversion = "18" in str(request["messages"][-1].get("content", "")) and "convert_units" in offered
-            name = "convert_units" if wants_conversion else "calculate"
-            arguments = ('{"value":"18","from_unit":"C","to_unit":"F"}' if wants_conversion
+            name = "remember" if wants_memory and "remember" in offered else "convert_units" if wants_conversion else "calculate"
+            arguments = ('{}' if name == "remember" else '{"value":"18","from_unit":"C","to_unit":"F"}' if wants_conversion
                          else '{"left":"2","operator":"*","right":"3"}')
             chunks = [
                 {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [

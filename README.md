@@ -16,6 +16,7 @@ flowchart LR
     A --> G[Spring WebFlux 网关]
     G --> M1[模型供应商 A]
     G --> M2[模型供应商 B]
+    G --> R[(Redis 限流)]
     A --> T[网页搜索 / 工作区文件等工具]
 ```
 
@@ -27,6 +28,7 @@ flowchart LR
 | Spring Gateway | 校验网关 Key、模型权限和额度，根据路由配置选择供应商 |
 | SQLite | 账号、Bot、会话、消息、回合、记忆和网关用量；Bot 数据按用户分库存储并加密 |
 | PostgreSQL + pgvector | 文档正文、片段和向量，按用户和 Bot 限定检索范围 |
+| Redis | 网关实例共享的每分钟请求限额，Lua 原子检查和登记 |
 
 浏览器使用 Session Cookie 登录，写操作携带 CSRF Token。Spring 取得登录用户后，还会检查 Bot、会话和文档的归属。Spring 调用 Python 使用服务令牌；Python 调用网关使用网关 Key。供应商 API Key 保留在网关侧，不返回浏览器。
 
@@ -64,7 +66,7 @@ sequenceDiagram
 
 SSE 用于通知页面更新，前端同时查询回合状态；页面中的消息从 Spring 读取。它不是把供应商的每个 token 直接透传到浏览器。
 
-网关使用 OpenAI 兼容的聊天接口。一个对外模型名可以映射到多个候选供应商，分别配置真实模型名。首选供应商发生可重试错误时，网关按顺序尝试备选；流式响应已经开始后，不再中途换供应商。网关同时检查 Key 的允许模型、每分钟请求数和累计请求额度。
+网关使用 OpenAI 兼容的聊天接口。一个对外模型名可以映射到多个候选供应商，分别配置真实模型名。首选供应商发生可重试错误时，网关按顺序尝试备选；流式响应已经开始后，不再中途换供应商。网关同时检查 Key 的允许模型、每分钟请求数和累计请求额度。Compose 默认使用 Redis 滚动窗口限流，超限返回 429 和 `Retry-After`，Redis 不可用时返回 503；累计额度与用量仍保存在 SQLite。
 
 ### 文档如何参与回答
 
@@ -113,6 +115,7 @@ if (-not (Test-Path deploy/config/gateway.json)) { Copy-Item deploy/config/gatew
 | `AGENT_SERVICE_TOKEN` | Spring 与 Python 之间的调用凭据，设置为随机长字符串 |
 | `BOT_GATEWAY_KEY` | 应用调用网关的凭据，设置为另一组随机长字符串 |
 | `RAG_PG_PASSWORD` | PostgreSQL 密码 |
+| `GATEWAY_REDIS_PASSWORD` | 内部 Redis 密码，设置为随机长字符串 |
 | `PRIMARY_PROVIDER_API_KEY` | 模型供应商的 API Key，配置模型时填写 |
 | `TAVILY_API_KEY` | 网页搜索凭据，不使用搜索时可留空 |
 
@@ -197,7 +200,8 @@ docker compose --env-file deploy/deploy.env -f compose.deploy.yaml up -d
 1. 创建 Bot，选择模型来源、模型和聊天模式，填写提示词。
 2. 在 Bot 下创建会话，发送消息，查看回合状态和回答。
 3. 打开文档知识库，上传文件；处理完成后，在该 Bot 中提问并查看引用来源。
-4. 需要工具时使用 Agent 模式。可使用网页搜索、工作区文件读写以及时间、日期等工具；搜索需要 Tavily Key。
+4. 需要工具时使用 Agent 模式。可使用网页搜索、工作区文件读写、长期记忆以及时间、日期等工具；搜索需要 Tavily Key。
+5. 在 Agent 模式发送“记住：我希望回答时先给结论”，可保存明确指定的记忆；同一 Bot 的后续会话会读取。右侧“记忆”面板可以查看、手动添加和删除。
 
 文件工具只能访问当前用户和 Bot 的工作区，支持列目录、读写文本和创建目录，不执行任意 Shell 命令。
 
@@ -241,4 +245,4 @@ npm run desktop:build
 
 GitHub Actions 检查前端、Python、两个 Spring 服务和模拟供应商集成链路，并构建 Windows 安装包；`v*` 标签用于发布安装包，不会自动部署服务器。配置见 [CI 工作流](.github/workflows/ci-cd.yml)。
 
-[部署说明](deploy/README.md) · [RAG 评测与重排配置](docs/RAG_EVALUATION.md) · [许可证](LICENSE)
+[部署说明](deploy/README.md) · [RAG 评测与重排配置](docs/RAG_EVALUATION.md) · [网关限流与压测](docs/GATEWAY_REDIS_LOAD.md) · [许可证](LICENSE)

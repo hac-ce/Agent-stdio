@@ -18,7 +18,7 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class BotDataService {
     private static final List<String> SUPPORTED_TOOLS = List.of(
-            "current_time", "calculate", "convert_units", "date_difference", "web_search", "workspace_file");
+            "current_time", "calculate", "convert_units", "date_difference", "web_search", "workspace_file", "remember");
     private final BotStore store;
     private final UserService users;
     private final ObjectMapper json;
@@ -190,7 +190,7 @@ public class BotDataService {
                  var requests = db.prepareStatement("DELETE FROM chat_requests WHERE conversation_id=?");
                  var messages = db.prepareStatement("DELETE FROM messages WHERE conversation_id=?");
                  var summary = db.prepareStatement("DELETE FROM conversation_summaries WHERE conversation_id=?");
-                 var linkedMemories = db.prepareStatement("DELETE FROM bot_memories WHERE source_conversation_id=?");
+                 var linkedMemories = db.prepareStatement("UPDATE bot_memories SET source_conversation_id=NULL,source_message_id=NULL WHERE source_conversation_id=?");
                  var conversation = db.prepareStatement("DELETE FROM conversations WHERE id=? AND bot_id=?")) {
                 toolCalls.setString(1, conversationId); toolCalls.executeUpdate();
                 sources.setString(1, conversationId); sources.executeUpdate();

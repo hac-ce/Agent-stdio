@@ -28,9 +28,10 @@ public class ChatGatewayController {
     private final GatewayConfig config;
     private final UsageStore usage;
     private final WebClient http;
+    private final GatewayRateLimiter limiter;
 
-    public ChatGatewayController(GatewayConfig config, UsageStore usage, WebClient.Builder builder) {
-        this.config = config; this.usage = usage; this.http = builder.build();
+    public ChatGatewayController(GatewayConfig config, UsageStore usage, WebClient.Builder builder, GatewayRateLimiter limiter) {
+        this.config = config; this.usage = usage; this.http = builder.build(); this.limiter = limiter;
     }
 
     @PostMapping(path = "/v1/chat/completions", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -51,16 +52,20 @@ public class ChatGatewayController {
                         .findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Model route not found"));
                 if (route.candidates() == null || route.candidates().isEmpty())
                     throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Model route has no providers");
-                return new Prepared(snapshot, route.candidates(), usage.reserve(key, model));
+                return new Prepared(snapshot, route.candidates());
             }).subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(prepared -> attempt(prepared.snapshot(), prepared.candidates(), 0,
-                            (ObjectNode) request, prepared.requestId())
-                            .doOnError(error -> record(prepared.requestId(), null, false)));
+                    .flatMap(prepared -> limiter.acquire(key)
+                            .doOnError(GatewayRateLimiter.RateLimitExceeded.class, error ->
+                                    exchange.getResponse().getHeaders().set("Retry-After", Long.toString(error.retryAfter())))
+                            .then(Mono.fromCallable(() -> usage.reserve(key, model))
+                                    .subscribeOn(Schedulers.boundedElastic()))
+                            .flatMap(requestId -> attempt(prepared.snapshot(), prepared.candidates(), 0,
+                                    (ObjectNode) request, requestId)
+                                    .doOnError(error -> record(requestId, null, false))));
         });
     }
 
-    private record Prepared(GatewayConfig.Snapshot snapshot, List<GatewayConfig.Candidate> candidates,
-                            String requestId) {}
+    private record Prepared(GatewayConfig.Snapshot snapshot, List<GatewayConfig.Candidate> candidates) {}
 
     private Mono<ResponseEntity<Flux<DataBuffer>>> attempt(GatewayConfig.Snapshot snapshot,
             List<GatewayConfig.Candidate> candidates, int index, ObjectNode request, String requestId) {

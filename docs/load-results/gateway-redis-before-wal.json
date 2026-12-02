@@ -1,0 +1,81 @@
+{
+  "utc": "2026-12-02T08:39:52.473041+00:00",
+  "platform": "Windows-11-10.0.22631-SP0",
+  "cpu_count": 20,
+  "java": "openjdk version \"21.0.13.1\" 2026-11-17 LTS",
+  "gateway_instances": 2,
+  "provider_wait_ms": 20,
+  "window_seconds": 60,
+  "seconds_per_level": 3.0,
+  "checks": {
+    "shared_limit_100_requests": {
+      "429": 88,
+      "200": 12
+    },
+    "upstream_calls_for_limited_key": 12,
+    "retry_after_valid": true,
+    "different_key_independent": true,
+    "shared_sqlite_quota_20_requests": {
+      "200": 5,
+      "429": 15
+    },
+    "sliding_window_expiry": true,
+    "redis_ttl_present": true,
+    "redis_outage_status": 503
+  },
+  "load": [
+    {
+      "concurrency": 1,
+      "requests": 81,
+      "elapsed_s": 3.001,
+      "rps": 26.99,
+      "statuses": {
+        "200": 81
+      },
+      "mean_ms": 37.05,
+      "p50_ms": 37.35,
+      "p95_ms": 39.71,
+      "p99_ms": 40.99
+    },
+    {
+      "concurrency": 10,
+      "requests": 245,
+      "elapsed_s": 3.18,
+      "rps": 77.05,
+      "statuses": {
+        "200": 245
+      },
+      "mean_ms": 127.27,
+      "p50_ms": 72.98,
+      "p95_ms": 365.04,
+      "p99_ms": 1065.28
+    },
+    {
+      "concurrency": 30,
+      "requests": 200,
+      "elapsed_s": 3.513,
+      "rps": 56.92,
+      "statuses": {
+        "200": 200
+      },
+      "mean_ms": 484.18,
+      "p50_ms": 277.02,
+      "p95_ms": 2429.38,
+      "p99_ms": 3037.21
+    },
+    {
+      "concurrency": 50,
+      "requests": 223,
+      "elapsed_s": 3.927,
+      "rps": 56.78,
+      "statuses": {
+        "200": 223
+      },
+      "mean_ms": 771.46,
+      "p50_ms": 615.82,
+      "p95_ms": 2540.97,
+      "p99_ms": 2989.65
+    }
+  ],
+  "scope": "Host JVMs + isolated Redis + mock SSE provider; excludes browser, Spring Bot, Python Agent, RAG and real LLM latency."
+}

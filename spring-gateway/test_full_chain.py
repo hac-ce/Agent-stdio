@@ -70,7 +70,7 @@ def main():
             gateway_config.write_text(json.dumps({
                 "keys": [{"id": "alice", "ownerUserId": "smoke-owner", "secretEnv": "SMOKE_GATEWAY_KEY",
                           "enabled": True, "models": ["smoke-model"], "requestsPerMinute": 20,
-                          "maxRequestsTotal": 20}],
+                          "maxRequestsTotal": 40}],
                 "providers": [
                     {"id": "first", "baseUrl": f"http://127.0.0.1:{providers[0].server_port}/v1",
                      "apiKeyEnv": "SMOKE_PROVIDER_1_KEY", "enabled": True},
@@ -193,6 +193,45 @@ def main():
                 conversion_tools = client.get(base + f"/turns/{conversion_id}/tools").json()
                 assert messages[-1]["role"] == "assistant" and "64.4 F" in messages[-1]["content"], messages[-1]
                 assert conversion_tools[0]["name"] == "convert_units" and conversion_tools[0]["ok"] is True, conversion_tools
+                remember_chat = client.post(base + "/chat", headers=headers,
+                    json={"text": "记住：我偏好简洁回答", "requestId": "remember_tool_123456"})
+                assert remember_chat.status_code == 201, remember_chat.text
+                remember_id = remember_chat.json()["id"]
+                for _ in range(150):
+                    remember_turn = client.get(base + f"/turns/{remember_id}").json()
+                    if remember_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert remember_turn["status"] == "done", remember_turn
+                remember_calls = client.get(base + f"/turns/{remember_id}/tools").json()
+                assert any(call["name"] == "remember" and call["ok"] for call in remember_calls), remember_calls
+                saved_memories = client.get(f"/api/bot-data/bots/{bot_id}/memories").json()
+                assert len(saved_memories) == 1 and saved_memories[0]["content"] == "我偏好简洁回答", saved_memories
+                auto_memory_id = saved_memories[0]["id"]
+                assert client.delete(base, headers=headers).status_code == 204
+                persisted = client.get(f"/api/bot-data/bots/{bot_id}/memories").json()
+                assert persisted[0]["id"] == auto_memory_id and persisted[0]["sourceConversationId"] is None
+                conversation = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
+                                           json={"title": "After deletion"})
+                assert conversation.status_code == 201
+                conv_id = conversation.json()["id"]
+                base = f"/api/bot-data/bots/{bot_id}/conversations/{conv_id}"
+                probe_conversation = client.post(f"/api/bot-data/bots/{bot_id}/conversations", headers=headers,
+                                                  json={"title": "Cross-session memory"})
+                assert probe_conversation.status_code == 201, probe_conversation.text
+                probe_base = f"/api/bot-data/bots/{bot_id}/conversations/{probe_conversation.json()['id']}"
+                probe = client.post(probe_base + "/chat", headers=headers,
+                                    json={"text": "回答风格？", "requestId": "memory_probe_123456"})
+                assert probe.status_code == 201, probe.text
+                for _ in range(150):
+                    probe_turn = client.get(probe_base + f"/turns/{probe.json()['id']}").json()
+                    if probe_turn["status"] in ("done", "error"):
+                        break
+                    time.sleep(0.1)
+                assert probe_turn["status"] == "done", probe_turn
+                assert any("我偏好简洁回答" in str(request.get("messages", "")) for _, request in Upstream.calls
+                           if request.get("model") == "success-native")
+                assert client.delete(f"/api/bot-data/bots/{bot_id}/memories/{auto_memory_id}", headers=headers).status_code == 204
                 document = client.post(f"/api/bot-data/bots/{bot_id}/knowledge", headers=headers,
                                        files={"file": ("facts.txt", b"The project mascot is cobalt fox.", "text/plain")})
                 assert document.status_code == 201, document.text

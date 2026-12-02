@@ -1,6 +1,20 @@
 name: spring-langgraph-bot-deploy
 
 services:
+  gateway-redis:
+    image: redis:8.2.3-alpine
+    environment:
+      REDIS_PASSWORD: ${GATEWAY_REDIS_PASSWORD:?Set GATEWAY_REDIS_PASSWORD in deploy/deploy.env}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --appendfsync everysec --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - gateway_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   init-data:
     image: busybox:1.37
     command: ["sh", "-c", "if [ ! -s /bot/bot.key ]; then head -c 32 /dev/urandom > /bot/bot.key; fi; chmod 600 /bot/bot.key; chown -R 10001:10001 /bot /gateway"]
@@ -34,12 +48,16 @@ services:
       SPRING_GATEWAY_PORT: 18200
       SPRING_GATEWAY_CONFIG_FILE: /config/gateway.json
       SPRING_GATEWAY_USAGE_DB: /data/gateway-usage.db
+      GATEWAY_RATE_LIMIT_MODE: redis
+      GATEWAY_REDIS_HOST: gateway-redis
     volumes:
       - ./deploy/config/gateway.json:/config/gateway.json:ro
       - gateway_data:/data
     depends_on:
       init-data:
         condition: service_completed_successfully
+      gateway-redis:
+        condition: service_healthy
     restart: unless-stopped
 
   langgraph-agent:
@@ -105,6 +123,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  gateway_redis_data:
   bot_data:
   gateway_data:
   rag_pg_data:

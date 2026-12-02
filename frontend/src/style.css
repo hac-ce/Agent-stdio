@@ -489,14 +489,8 @@ body { background: #f8f8f7; }
 .overview-heading p { margin: 0; color: #85807c; font-size: 13px; }
 .overview-create { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 39px; padding: 0 15px; border: 1px solid #d37852; border-radius: 7px; color: white; background: #de865e; font-size: 12px; font-weight: 650; white-space: nowrap; cursor: pointer; }
 .overview-create:hover { background: #c96e47; }
-.overview-stats { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin: 17px 0 33px; }
-.stat-card { display: grid; grid-template-columns: 32px 1fr; grid-template-rows: 22px 31px; column-gap: 12px; align-items: center; min-height: 83px; padding: 14px 17px; border: 1px solid #efedeb; border-radius: 9px; background: #fff; box-shadow: 0 2px 8px #2b211007; }
-.stat-icon { grid-row: 1 / 3; color: #bc8064; }
-.stat-card small { color: #aaa5a1; font-size: 11px; }
-.stat-card strong { color: #272422; font-size: 23px; line-height: 1; }
-.overview-section-heading { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 17px; }
-.overview-section-heading h2 { margin: 5px 0 0; color: #2d2927; font-size: 21px; font-weight: 750; letter-spacing: -.04em; }
-.overview-section-heading > span { color: #b27052; font-size: 12px; }
+.overview-count { margin-left:6px; color:#8d97a7; font-size:14px; font-weight:500; vertical-align:middle; }
+.overview-heading { margin-bottom:24px; }
 .overview-bot-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
 .overview-bot-card { display: flex; min-width: 0; min-height: 158px; flex-direction: column; align-items: flex-start; padding: 20px 19px 15px; border: 1px solid #eeebe8; border-radius: 9px; text-align: left; background: #fff; cursor: pointer; transition: transform .16s,border-color .16s,box-shadow .16s; }
 .overview-bot-card:hover { transform: translateY(-3px); border-color: #e2bda7; box-shadow: 0 10px 24px #53382712; }
@@ -578,6 +572,13 @@ body { background:#fff; }
 .composer-meta { display:flex; align-items:center; gap:17px; min-height:30px; padding:0 7px 10px; }
 .composer-meta button { display:inline-flex; align-items:center; gap:5px; padding:2px 0; border:0; color:#525b68; background:transparent; font-size:11px; cursor:pointer; }
 .composer-meta button:hover { color:#5275ba; }
+.composer-bot-name, .composer-select { display:inline-flex; align-items:center; gap:5px; color:#525b68; font-size:11px; }
+.composer-select select, .composer-model-select select { max-width:170px; padding:2px 14px 2px 0; border:0; color:inherit; background:transparent; font:inherit; cursor:pointer; }
+.composer-select select:hover, .composer-model-select select:hover { color:#5275ba; }
+.composer-select select:disabled, .composer-model-select select:disabled { opacity:.6; cursor:not-allowed; }
+.composer-model-select { color:#7a828e; font-size:10px; }
+.composer-file-input { display:none; }
+.dropzone { min-height:100px; justify-content:center; }
 .composer { min-height:115px; padding:0; border:1px solid #e6e9ef; border-radius:21px; background:#fff; box-shadow:0 7px 27px #25324c0c; }
 .composer:focus-within { border-color:#b8caed; box-shadow:0 0 0 3px #edf3ff,0 7px 27px #25324c0c; }
 .composer textarea { min-height:69px; padding:15px 16px 8px; color:#27303a; font-size:13px; }
@@ -681,3 +682,42 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .login-panel input { border-color:#dfe5ee; background:#fff; }
 .login-panel input:focus { border-color:#9db7e8; box-shadow:0 0 0 4px #eaf1fd; }
 .eyebrow { color:#6485be; }
+
+/* A compact type scale that stays readable in Chinese and English. */
+:root { font-family:'Segoe UI','Microsoft YaHei UI','PingFang SC',system-ui,sans-serif; }
+body { font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; }
+.brand-copy strong { font-size:15px; font-weight:700; letter-spacing:-.02em; }
+.topbar-nav button, .sidebar-main-nav button { font-size:13px; }
+.sidebar-section-head { font-size:12px; }
+.search-field input, .bot-entry-copy small, .conversation-entry span, .list-empty { font-size:12px; }
+.bot-entry-copy strong, .sidebar-account, .new-conversation-button { font-size:13px; }
+.chat-title-copy strong { font-size:14px; font-weight:650; }
+.header-action, .balance-chip { font-size:12px; }
+.welcome-state h1 { font-size:clamp(25px,2.7vw,32px); font-weight:650; }
+.composer-meta, .composer-select, .composer-select select { font-size:12px; }
+.composer-model-select, .composer-model-select select, .composer-text-button { font-size:12px; }
+.composer textarea { font-size:14px; line-height:1.65; }
+.message-meta, .source-copy small, .activity-item small { font-size:11px; }
+.message-bubble, .assistant-content { font-size:14px; line-height:1.8; }
+.assistant-content pre, .assistant-content table { font-size:12px; }
+.activity-item, .source-copy strong, .document-copy strong { font-size:12px; }
+.inspector-tabs button, .dropzone strong, .document-copy small, .document-model { font-size:11px; }
+.panel-heading h2 { font-size:16px; }
+.settings-form > label, .create-dialog > label, .create-dialog .form-row > label, .field-label { font-size:12px; }
+.settings-form input:not([type=checkbox]), .settings-form select, .settings-form textarea, .create-dialog input:not([type=checkbox]), .create-dialog select, .create-dialog textarea { font-size:12px; }
+.mode-switch button, .primary-button, .secondary-button, .login-panel label, .login-panel input { font-size:12px; }
+.login-panel h1 { font-size:26px; }
+.overview-heading h1 { margin-bottom:0; }
+.overview-count { font-size:14px; }
+.overview-empty .primary-button { margin-top:14px; }
+.memory-form { display:grid; gap:9px; margin:14px 16px 18px; }
+.memory-form textarea { width:100%; min-height:84px; resize:vertical; padding:10px 11px; border:1px solid #dfe5ee; border-radius:7px; background:#fff; color:#27303b; font:inherit; }
+.memory-form .primary-button { justify-self:end; }
+.memory-list { display:grid; gap:8px; padding:0 16px 18px; }
+.memory-item { display:flex; align-items:flex-start; gap:8px; padding:10px 11px; border:1px solid #e9edf3; border-radius:7px; background:#fff; }
+.memory-item p { flex:1; min-width:0; margin:0; overflow-wrap:anywhere; white-space:pre-wrap; color:#394454; line-height:1.6; }
+.memory-item button { flex:none; }
+@media(max-width:390px) {
+  .brand-copy strong { font-size:12px; }
+  .composer-model-select select { max-width:112px; }
+}

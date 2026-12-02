@@ -56,6 +56,8 @@ jobs:
       - run: bash spring-gateway/mvnw -B -ntp -f spring-gateway/pom.xml package
       - name: Test LangGraph and provider failover
         run: python spring-gateway/test_langgraph_integration.py
+      - name: Verify shared Redis admission with two gateways
+        run: python spring-gateway/test_redis_load.py --seconds 1
       - name: Test complete Spring, Agent, Gateway and pgvector flow
         run: python spring-gateway/test_full_chain.py
 

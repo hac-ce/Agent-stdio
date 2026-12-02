@@ -7,6 +7,7 @@ export interface Source { label: string; documentId: string; name: string; ordin
 export interface KnowledgeDocument { id: string; name: string; chunks: number; embeddingModel: string }
 export interface ModelSource { id: string; models: string[] }
 export interface ToolCall { id: number; turnId: string; name: string; ok: boolean; createdAt: number }
+export interface Memory { id: string; botId: string; content: string; sourceConversationId: string | null; createdAt: number }
 export interface ModelBalance { isAvailable: boolean; message?: string; balances: Array<{ currency: string; totalBalance: string; grantedBalance: string; toppedUpBalance: string }> }
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
@@ -55,6 +56,9 @@ export const api = {
   turnSources: (bot: string, conv: string, turn: string) => request<Source[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/sources`),
   toolCalls: (bot: string, conv: string, turn: string) => request<ToolCall[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/tools`),
   documents: (bot: string) => request<KnowledgeDocument[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/knowledge`),
+  memories: (bot: string) => request<Memory[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/memories`),
+  addMemory: (bot: string, content: string) => request<Memory>(`/api/bot-data/bots/${encodeURIComponent(bot)}/memories`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ content }) }),
+  removeMemory: (bot: string, id: string) => request<void>(`/api/bot-data/bots/${encodeURIComponent(bot)}/memories/${encodeURIComponent(id)}`, { method:'DELETE' }),
   upload: (bot: string, file: File) => { const body=new FormData();body.append('file',file);return request<KnowledgeDocument>(`/api/bot-data/bots/${encodeURIComponent(bot)}/knowledge`,{method:'POST',body}) },
   replaceDocument: (bot: string, doc: string, file: File) => { const body=new FormData();body.append('file',file);return request<KnowledgeDocument>(`/api/bot-data/bots/${encodeURIComponent(bot)}/knowledge/${encodeURIComponent(doc)}/replace`,{method:'POST',body}) },
   removeDocument: (bot: string, doc: string) => request<void>(`/api/bot-data/bots/${encodeURIComponent(bot)}/knowledge/${encodeURIComponent(doc)}`,{method:'DELETE'}),

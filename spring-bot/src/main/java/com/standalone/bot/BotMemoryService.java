@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
@@ -13,6 +14,11 @@ import org.springframework.web.server.ResponseStatusException;
 /** Explicit, user-managed memories are separate from imported document chunks. */
 @Service
 public class BotMemoryService {
+    private static final Pattern MEMORY_REQUEST = Pattern.compile(
+            "^\\s*(?:请|帮我)?(?:记住|记下|保存为长期记忆|remember\\b)\\s*[：:,，]?\\s*(.+)$",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern SENSITIVE = Pattern.compile(
+            "密码|密钥|身份证|银行卡|\\b(?:api.?key|token|secret|password)\\b", Pattern.CASE_INSENSITIVE);
     private final BotStore store;
     private final BotDataService bots;
 
@@ -97,6 +103,64 @@ public class BotMemoryService {
             delete.setString(1,id);delete.setString(2,botId);
             if(delete.executeUpdate()!=1) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         } catch(SQLException e) { throw unavailable(e); }
+    }
+
+    public void saveFromTurn(String user, String botId, String conversationId, String turnId) {
+        try (Connection db = store.open(user)) {
+            db.setAutoCommit(false);
+            try {
+                long messageId;
+                String message;
+                try (var query = db.prepareStatement(
+                        "SELECT t.user_message_id,m.content FROM chat_turns t "
+                        + "JOIN conversations c ON c.id=t.conversation_id "
+                        + "JOIN messages m ON m.id=t.user_message_id AND m.conversation_id=c.id "
+                        + "WHERE t.id=? AND t.conversation_id=? AND t.status='running' AND c.bot_id=? AND m.role='user'")) {
+                    query.setString(1, turnId);
+                    query.setString(2, conversationId);
+                    query.setString(3, botId);
+                    try (var rows = query.executeQuery()) {
+                        if (!rows.next()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Memory turn is invalid");
+                        messageId = rows.getLong(1);
+                        message = rows.getString(2);
+                    }
+                }
+                var match = MEMORY_REQUEST.matcher(message);
+                if (!match.matches()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Explicit memory request required");
+                String content = match.group(1).trim();
+                if (content.isEmpty() || content.length() > 500 || SENSITIVE.matcher(content).find())
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Memory content is not allowed");
+                try (var existing = db.prepareStatement("SELECT 1 FROM bot_memories WHERE source_message_id=?")) {
+                    existing.setLong(1, messageId);
+                    try (var rows = existing.executeQuery()) {
+                        if (rows.next()) { db.commit(); return; }
+                    }
+                }
+                try (var count = db.prepareStatement("SELECT COUNT(*) FROM bot_memories WHERE bot_id=?")) {
+                    count.setString(1, botId);
+                    try (var rows = count.executeQuery()) {
+                        rows.next();
+                        if (rows.getInt(1) >= 100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Memory limit reached");
+                    }
+                }
+                long now = System.currentTimeMillis();
+                try (var insert = db.prepareStatement(
+                        "INSERT INTO bot_memories(id,bot_id,content,source_conversation_id,source_message_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")) {
+                    insert.setString(1, UUID.randomUUID().toString());
+                    insert.setString(2, botId);
+                    insert.setString(3, content);
+                    insert.setString(4, conversationId);
+                    insert.setLong(5, messageId);
+                    insert.setLong(6, now);
+                    insert.setLong(7, now);
+                    insert.executeUpdate();
+                }
+                db.commit();
+            } catch (SQLException | RuntimeException e) {
+                db.rollback();
+                throw e;
+            }
+        } catch (SQLException e) { throw unavailable(e); }
     }
 
     public String context(String user, String botId) {

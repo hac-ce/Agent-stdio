@@ -86,6 +86,7 @@ public class LangGraphChatExecutor {
                     .build();
             HttpResponse<java.io.InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
             String answer = null;
+            boolean saveMemory = false;
             try (var reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
                 if (response.statusCode() != 200) throw new IllegalStateException("LangGraph HTTP status " + response.statusCode());
                 int bytes = 0;
@@ -100,6 +101,10 @@ public class LangGraphChatExecutor {
                         if (!event.path("ok").isBoolean()) throw new IllegalStateException("Invalid tool event");
                         data.recordToolCall(userId, botId, conversationId, turnId,
                                 event.path("name").asText(), event.path("ok").asBoolean());
+                        if (event.path("name").asText().equals("remember")) {
+                            if (!event.path("ok").asBoolean()) throw new IllegalStateException("Memory tool failed");
+                            saveMemory = true;
+                        }
                     }
                     if (type.equals("done")) {
                         answer = event.path("text").asText("");
@@ -109,6 +114,7 @@ public class LangGraphChatExecutor {
             }
             if (answer == null || answer.isBlank()) throw new IllegalStateException("LangGraph returned no answer");
             KnowledgeService.validateCitations(answer, retrieved.sources());
+            if (saveMemory) memories.saveFromTurn(userId, botId, conversationId, turnId);
             data.completeTurn(userId, botId, conversationId, turnId, answer);
         } catch (Exception e) {
             log.warn("Chat turn {} failed: {}", turnId, e.getClass().getSimpleName());

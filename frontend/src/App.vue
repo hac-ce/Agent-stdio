@@ -4,15 +4,15 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import {
   Activity, ArrowDown, BookOpen, Bot as BotIcon, Check, FolderOpen,
-  FileText, LogOut, Menu, MessageSquare,
+  FileText, LogOut, Menu, MessageSquare, Brain, Trash2,
   Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
 } from '@lucide/vue'
 import { api, apiUrl, login, type Bot, type Conversation, type KnowledgeDocument, type Message,
-  type ModelBalance, type ModelSource, type Source, type ToolCall, type User } from './api'
+  type Memory, type ModelBalance, type ModelSource, type Source, type ToolCall, type User } from './api'
 
 const toolLabels: Record<string, string> = {
   current_time: '时区时间', calculate: '精确计算', convert_units: '单位换算',
-  date_difference: '日期计算', web_search: '网页搜索', workspace_file: '工作区文件',
+  date_difference: '日期计算', web_search: '网页搜索', workspace_file: '工作区文件', remember: '长期记忆',
 }
 
 const user = ref<User | null>(null)
@@ -26,23 +26,25 @@ const conversations = ref<Conversation[]>([])
 const selectedConversation = ref('')
 const messages = ref<Message[]>([])
 const documents = ref<KnowledgeDocument[]>([])
+const memories = ref<Memory[]>([])
+const memoryDraft = ref('')
 const sources = ref<Source[]>([])
 const toolCalls = ref<ToolCall[]>([])
 const modelSources = ref<ModelSource[]>([])
 const modelBalance = ref<ModelBalance | null>(null)
-const balanceLoading = ref(false)
 const botSearch = ref('')
 const conversationSearch = ref('')
 const question = ref('')
 const progress = ref('')
 const preview = ref('')
 const previewTitle = ref('')
-const inspectorTab = ref<'knowledge' | 'settings'>('knowledge')
+const inspectorTab = ref<'knowledge' | 'memory' | 'settings'>('knowledge')
 const createOpen = ref(false)
 const navOpen = ref(false)
 const inspectorOpen = ref(false)
 const activeView = ref<'overview' | 'chat'>('chat')
 const messagesElement = ref<HTMLElement | null>(null)
+const composerFileInput = ref<HTMLInputElement | null>(null)
 const draft = reactive({
   name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent',
 })
@@ -55,8 +57,8 @@ const visibleBots = computed(() => bots.value.filter(bot => bot.name.toLowerCase
 const visibleConversations = computed(() => conversations.value.filter(conversation =>
   conversation.title.toLowerCase().includes(conversationSearch.value.trim().toLowerCase())))
 const modelOptions = computed(() => modelSources.value.find(source => source.id === draft.modelSource)?.models || [])
-const agentCount = computed(() => bots.value.filter(bot => bot.mode === 'agent').length)
-const chatCount = computed(() => bots.value.length - agentCount.value)
+const selectedModelValue = computed(() => currentBot.value
+  ? JSON.stringify([currentBot.value.modelSource, currentBot.value.defaultModel]) : '')
 
 function openBot(botId: string) {
   if (selectedBot.value !== botId) selectedConversation.value = ''
@@ -77,6 +79,44 @@ function openSettings() {
   inspectorTab.value = 'settings'
   inspectorOpen.value = true
   navOpen.value = false
+}
+
+function openFilePicker() { composerFileInput.value?.click() }
+
+async function updateBotQuick(changes: Partial<Bot>) {
+  const bot = currentBot.value
+  if (!bot || busy.value) return
+  busy.value = true; error.value = ''
+  try {
+    const updated = await api.updateBot(bot.id, {
+      ...bot, ...changes, tools: changes.mode === 'chat' ? [] : bot.tools,
+    })
+    bots.value = bots.value.map(item => item.id === updated.id ? updated : item)
+    // Preserve unrelated edits in the settings form while keeping its changed fields current.
+    if (selectedBot.value === bot.id) Object.assign(draft, {
+      ...(changes.mode ? { mode: updated.mode } : {}),
+      ...(changes.modelSource ? { modelSource: updated.modelSource, defaultModel: updated.defaultModel } : {}),
+    })
+    if (changes.defaultModel || changes.modelSource) await loadModelBalance(updated)
+  } catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function changeMode(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const mode = select.value
+  if (mode === 'chat' || mode === 'agent') await updateBotQuick({ mode })
+  select.value = currentBot.value?.mode || ''
+}
+
+async function changeModel(event: Event) {
+  const select = event.target as HTMLSelectElement
+  try {
+    const [modelSource, defaultModel] = JSON.parse(select.value) as [string, string]
+    if (modelSources.value.some(source => source.id === modelSource && source.models.includes(defaultModel)))
+      await updateBotQuick({ modelSource, defaultModel })
+  } catch { setError(new Error('模型选择无效，请重试')) }
+  select.value = selectedModelValue.value
 }
 
 function startNewConversation() {
@@ -127,10 +167,8 @@ async function loadSession() {
 
 async function loadModelBalance(bot = currentBot.value) {
   if (!bot) { modelBalance.value = null; return }
-  balanceLoading.value = true
   try { modelBalance.value = await api.balance(bot.modelSource, bot.defaultModel) }
   catch { modelBalance.value = { isAvailable: false, balances: [], message: '暂不可用' } }
-  finally { balanceLoading.value = false }
 }
 
 async function signIn() {
@@ -209,6 +247,29 @@ async function loadDocuments(botId = selectedBot.value) {
   if (!botId) { documents.value = []; return }
   const result = await api.documents(botId)
   if (selectedBot.value === botId) documents.value = result
+}
+
+async function loadMemories(botId = selectedBot.value) {
+  if (!botId) { memories.value = []; return }
+  const result = await api.memories(botId)
+  if (selectedBot.value === botId) memories.value = result
+}
+
+async function addMemory() {
+  const content = memoryDraft.value.trim()
+  if (!selectedBot.value || !content || busy.value) return
+  busy.value = true; error.value = ''
+  try { await api.addMemory(selectedBot.value, content); memoryDraft.value = ''; await loadMemories() }
+  catch (cause) { setError(cause) }
+  finally { busy.value = false }
+}
+
+async function removeMemory(id: string) {
+  if (!selectedBot.value || busy.value || !window.confirm('删除这条记忆？')) return
+  busy.value = true; error.value = ''
+  try { await api.removeMemory(selectedBot.value, id); await loadMemories() }
+  catch (cause) { setError(cause) }
+  finally { busy.value = false }
 }
 
 async function createConversation() {
@@ -321,6 +382,7 @@ function monitorTurn(botId: string, conversationId: string, turnId: string): Pro
             api.turnSources(botId, conversationId, turnId),
             api.toolCalls(botId, conversationId, turnId),
           ])
+          if (calls.some(call => call.name === 'remember' && call.ok)) await loadMemories(botId)
           if (selectedBot.value === botId && selectedConversation.value === conversationId) {
             sources.value = turnSources; toolCalls.value = calls
             if (state.status === 'error') setError(new Error(state.error || 'Agent 回答失败'))
@@ -352,7 +414,7 @@ watch(selectedBot, async botId => {
   error.value = ''; progress.value = ''; toolCalls.value = []; sources.value = []; conversationSearch.value = ''
   syncDraft(currentBot.value)
   void loadModelBalance(currentBot.value)
-  try { await Promise.all([loadConversations(botId), loadDocuments(botId)]) }
+  try { await Promise.all([loadConversations(botId), loadDocuments(botId), loadMemories(botId)]) }
   catch (cause) { setError(cause) }
 })
 
@@ -413,8 +475,8 @@ onBeforeUnmount(() => events?.close())
     </section>
     <form class="login-panel" @submit.prevent="signIn">
       <h1>登录工作区</h1>
-      <label>用户名<input v-model="username" autocomplete="username" placeholder="输入用户名" required></label>
-      <label>密码<input v-model="password" type="password" autocomplete="current-password" placeholder="输入密码" required></label>
+      <label>用户名<input v-model="username" autocomplete="username" required></label>
+      <label>密码<input v-model="password" type="password" autocomplete="current-password" required></label>
       <button class="primary-button login-submit" :disabled="busy"><span>{{ busy ? '正在登录…' : '登录' }}</span><ArrowDown v-if="!busy" :size="16" class="rotate-45" /></button>
       <p v-if="error" class="inline-error">{{ error }}</p>
     </form>
@@ -438,11 +500,9 @@ onBeforeUnmount(() => events?.close())
       <div class="sidebar-mobile-head"><strong>工作区</strong><button class="icon-button" aria-label="关闭导航" @click="navOpen = false"><X :size="18" /></button></div>
       <button class="new-bot-button new-conversation-button" :disabled="!currentBot || busy" @click="startNewConversation"><Plus :size="16" /> 新会话</button>
       <nav class="sidebar-main-nav" aria-label="工作区导航">
-        <button @click="openSettings"><Settings2 :size="17" /> Bot 设置</button>
         <button @click="openKnowledge"><FolderOpen :size="17" /> 文档知识库</button>
-        <button :class="{ active: activeView === 'overview' }" @click="activeView = 'overview'; navOpen = false"><BookOpen :size="17" /> 更多 Bot</button>
       </nav>
-      <div class="sidebar-section-head bot-section-heading"><span>工作区 · 我的 Bots</span><button class="small-icon-button" type="button" aria-label="新建 Bot" title="新建 Bot" @click="startCreateBot"><Plus :size="15" /></button></div>
+      <div class="sidebar-section-head bot-section-heading"><span>我的 Bot</span><button class="small-icon-button" type="button" aria-label="新建 Bot" title="新建 Bot" @click="startCreateBot"><Plus :size="15" /></button></div>
       <label class="search-field"><Search :size="15" /><input v-model="botSearch" placeholder="搜索 Bot"></label>
       <div class="bot-list">
         <div v-for="bot in visibleBots" :key="bot.id" class="sidebar-row">
@@ -473,19 +533,11 @@ onBeforeUnmount(() => events?.close())
 
     <main v-if="activeView === 'overview'" class="overview-area">
       <div class="overview-content">
-        <div class="overview-eyebrow">YOUR WORKSPACE</div>
-        <div class="overview-heading"><div><h1>我的工作区</h1><p>选择一个 Bot，继续你的对话。</p></div><button class="overview-create" @click="startCreateBot"><Plus :size="17" /> 新建 Bot</button></div>
-        <section class="overview-stats" aria-label="工作区概况">
-          <div class="stat-card"><span class="stat-icon"><BotIcon :size="20" /></span><small>Bot 总数</small><strong>{{ bots.length }}</strong></div>
-          <div class="stat-card"><span class="stat-icon"><Zap :size="20" /></span><small>Agent Bot</small><strong>{{ agentCount }}</strong></div>
-          <div class="stat-card"><span class="stat-icon"><MessageSquare :size="20" /></span><small>聊天 Bot</small><strong>{{ chatCount }}</strong></div>
-          <div class="stat-card"><span class="stat-icon"><BookOpen :size="20" /></span><small>当前知识文档</small><strong>{{ documents.length }}</strong></div>
-        </section>
-        <div class="overview-section-heading"><div><span class="overview-eyebrow">BOTS</span><h2>选择 Bot</h2></div><span>{{ bots.length }} 个 Bot</span></div>
+        <div class="overview-heading"><h1>我的 Bot <span class="overview-count">{{ bots.length }}</span></h1><button class="overview-create" @click="startCreateBot"><Plus :size="17" /> 新建 Bot</button></div>
         <div v-if="bots.length" class="overview-bot-grid">
-          <button v-for="bot in bots" :key="bot.id" class="overview-bot-card" @click="openBot(bot.id)"><span class="overview-card-icon"><component :is="bot.mode === 'agent' ? Sparkles : BotIcon" :size="22" /></span><strong>{{ bot.name }}</strong><small>{{ bot.mode === 'agent' ? 'Agent · 可调用工具' : '纯聊天' }}</small><span class="overview-card-bottom"><span>{{ bot.defaultModel }}</span><ArrowDown :size="16" /></span></button>
+          <button v-for="bot in bots" :key="bot.id" class="overview-bot-card" @click="openBot(bot.id)"><span class="overview-card-icon"><component :is="bot.mode === 'agent' ? Sparkles : BotIcon" :size="22" /></span><strong>{{ bot.name }}</strong><small>{{ bot.mode === 'agent' ? 'Agent' : '聊天' }}</small><span class="overview-card-bottom"><span>{{ bot.defaultModel }}</span><ArrowDown :size="16" /></span></button>
         </div>
-        <div v-else class="overview-empty"><BotIcon :size="28" /><h2>从第一个 Bot 开始</h2><p>创建 Bot 后，就可以配置模型并开始对话。</p><button class="primary-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button></div>
+        <div v-else class="overview-empty"><BotIcon :size="28" /><h2>暂无 Bot</h2><button class="primary-button" @click="startCreateBot"><Plus :size="16" /> 新建 Bot</button></div>
       </div>
     </main>
 
@@ -493,14 +545,11 @@ onBeforeUnmount(() => events?.close())
       <div class="chat-header">
         <div class="chat-title-wrap">
           <div class="chat-bot-mark"><BotIcon :size="19" /></div>
-          <div class="chat-title-copy"><strong>{{ currentBot?.name || '选择一个 Bot' }}</strong><small v-if="currentBot">{{ currentBot.defaultModel }}</small></div>
-          <span v-if="currentBot" class="mode-badge" :class="currentBot.mode">{{ currentBot.mode === 'agent' ? 'Agent' : '纯聊天' }}</span>
-          <span v-if="currentBot && modelBalance?.isAvailable && modelBalance.balances.length" class="balance-chip" :title="'DeepSeek 账户余额'">{{ modelBalance.balances.map(item => `${item.totalBalance} ${item.currency}`).join(' · ') }}</span>
-          <span v-else-if="currentBot && balanceLoading" class="balance-chip muted">读取余额…</span>
-          <span v-else-if="currentBot && modelBalance && !modelBalance.isAvailable" class="balance-chip muted" :title="modelBalance.message || ''">余额查询不可用</span>
+          <div class="chat-title-copy"><strong>{{ currentBot?.name || '选择一个 Bot' }}</strong></div>
+          <span v-if="currentBot && modelBalance?.isAvailable && modelBalance.balances.length" class="balance-chip" title="账户余额">{{ modelBalance.balances.map(item => `${item.totalBalance} ${item.currency}`).join(' · ') }}</span>
         </div>
         <div class="chat-header-actions">
-          <button v-if="currentBot" class="header-action" @click="inspectorTab = 'settings'; inspectorOpen = true"><Settings2 :size="16" /><span>配置</span></button>
+          <button v-if="currentBot" class="header-action" @click="openSettings"><Settings2 :size="16" /><span>Bot 设置</span></button>
           <button class="icon-button mobile-only" title="打开详情" aria-label="打开详情" @click="inspectorOpen = true"><BookOpen :size="17" /></button>
         </div>
       </div>
@@ -508,14 +557,13 @@ onBeforeUnmount(() => events?.close())
       <template v-if="currentBot">
         <div ref="messagesElement" class="messages-scroll">
           <div v-if="(!selectedConversation || !messages.length) && !busy" class="welcome-state">
-            <h1><Sparkles :size="28" /> 从这里开始</h1>
-            <p>{{ currentBot.name }} 已准备好，输入问题或任务。</p>
+            <h1><Sparkles :size="28" /> 有什么可以帮你？</h1>
           </div>
           <div v-else class="message-list">
-            <article v-for="(message, index) in messages" :key="message.id" class="message-row" :class="message.role">
+            <article v-for="message in messages" :key="message.id" class="message-row" :class="message.role">
               <div v-if="message.role !== 'user'" class="message-avatar"><BotIcon :size="16" /></div>
               <div class="message-content-wrap">
-                <div class="message-meta"><strong>{{ message.role === 'user' ? '你' : currentBot?.name || 'Bot' }}</strong><span v-if="message.role !== 'user' && index === messages.length - 1" class="answer-label"><Check :size="12" /> 回答</span></div>
+                <div class="message-meta"><strong>{{ message.role === 'user' ? '你' : currentBot?.name || 'Bot' }}</strong></div>
                 <div v-if="message.role === 'user'" class="message-bubble user-bubble"><p>{{ message.content }}</p></div>
                 <div v-else class="assistant-content markdown-content" v-html="renderMarkdown(message.content)"></div>
               </div>
@@ -523,20 +571,20 @@ onBeforeUnmount(() => events?.close())
             </article>
             <div v-if="progress" class="thinking-row"><span class="thinking-dots"><i></i><i></i><i></i></span><span>{{ progress }}</span></div>
             <section v-if="toolCalls.length" class="activity-log">
-              <div class="activity-heading"><Activity :size="14" /><strong>Agent 执行</strong><span>{{ toolCalls.length }} 项操作</span></div>
+              <div class="activity-heading"><Activity :size="14" /><strong>Agent 执行</strong></div>
               <div v-for="call in toolCalls" :key="call.id" class="activity-item"><span class="activity-check" :class="{ failed: !call.ok }"><Check v-if="call.ok" :size="12" /><X v-else :size="12" /></span><span>{{ toolLabel(call.name) }}</span><small>{{ call.ok ? '已完成' : '失败' }}</small></div>
             </section>
             <section v-if="sources.length" class="source-panel">
               <div class="source-heading"><BookOpen :size="14" /><strong>知识来源</strong><span>{{ sources.length }}</span></div>
-              <button v-for="source in sources" :key="source.label" class="source-row" @click="showChunk(source)"><span class="source-label">{{ source.label }}</span><span class="source-copy"><strong>{{ source.name }}</strong><small>片段 {{ source.ordinal }} · 相似度 {{ source.score.toFixed(2) }}</small></span><FileText :size="15" /></button>
+              <button v-for="source in sources" :key="source.label" class="source-row" @click="showChunk(source)"><span class="source-label">{{ source.label }}</span><span class="source-copy"><strong>{{ source.name }}</strong><small>片段 {{ source.ordinal }}</small></span><FileText :size="15" /></button>
             </section>
           </div>
         </div>
         <div class="composer-wrap">
-          <div class="composer-meta"><button @click="openKnowledge"><FolderOpen :size="15" /> {{ currentBot.name }}</button><button @click="openSettings"><Sparkles :size="15" /> {{ currentBot.mode === 'agent' ? 'Agent 模式' : '标准模式' }}</button></div>
+          <div class="composer-meta"><label class="composer-select"><Sparkles :size="15" /><select :value="currentBot.mode" :disabled="busy" aria-label="切换运行模式" title="切换运行模式" @change="changeMode"><option value="agent">Agent</option><option value="chat">聊天</option></select></label></div>
           <form class="composer" @submit.prevent="send">
-            <textarea v-model="question" :disabled="busy" rows="1" placeholder="描述你想完成的任务，或直接开始对话…" @keydown="onComposerKeydown"></textarea>
-            <div class="composer-toolbar"><div class="composer-context"><button type="button" class="composer-tool-button" title="打开文档知识库" @click="openKnowledge"><Plus :size="16" /></button><button type="button" class="composer-text-button" @click="openKnowledge"><BookOpen :size="13" /> 工作区文档{{ documents.length ? ` · ${documents.length}` : '' }}</button></div><div class="composer-end"><button type="button" class="composer-text-button" @click="openSettings">{{ currentBot.defaultModel }} <Settings2 :size="13" /></button><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><ArrowDown :size="18" /></button></div></div>
+            <textarea v-model="question" :disabled="busy" rows="1" placeholder="输入消息…" @keydown="onComposerKeydown"></textarea>
+            <div class="composer-toolbar"><div class="composer-context"><input ref="composerFileInput" class="composer-file-input" type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="busy" @change="upload"><button type="button" class="composer-tool-button" title="导入文档" aria-label="导入文档" :disabled="busy" @click="openFilePicker"><Plus :size="16" /></button><button type="button" class="composer-text-button" @click="openKnowledge"><BookOpen :size="13" /> 文档{{ documents.length ? ` · ${documents.length}` : '' }}</button></div><div class="composer-end"><label class="composer-model-select"><select :value="selectedModelValue" :disabled="busy" aria-label="切换模型" title="切换模型" @change="changeModel"><optgroup v-for="source in modelSources" :key="source.id" :label="source.id"><option v-for="model in source.models" :key="model" :value="JSON.stringify([source.id, model])">{{ model }}</option></optgroup></select></label><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><ArrowDown :size="18" /></button></div></div>
           </form>
         </div>
       </template>
@@ -544,12 +592,12 @@ onBeforeUnmount(() => events?.close())
     </main>
 
     <aside v-if="activeView === 'chat'" class="inspector" :class="{ 'drawer-open': inspectorOpen }">
-      <div class="inspector-mobile-head"><strong>{{ inspectorTab === 'knowledge' ? '知识库' : 'Bot 设置' }}</strong><button class="icon-button" aria-label="关闭详情" @click="inspectorOpen = false"><X :size="18" /></button></div>
+      <div class="inspector-mobile-head"><strong>{{ inspectorTab === 'knowledge' ? '知识库' : inspectorTab === 'memory' ? '长期记忆' : 'Bot 设置' }}</strong><button class="icon-button" aria-label="关闭详情" @click="inspectorOpen = false"><X :size="18" /></button></div>
       <button class="inspector-close" type="button" title="关闭侧栏" aria-label="关闭侧栏" @click="inspectorOpen = false"><X :size="17" /></button>
-      <div class="inspector-tabs"><button :class="{ active: inspectorTab === 'knowledge' }" @click="inspectorTab = 'knowledge'"><BookOpen :size="15" /> 知识库</button><button :class="{ active: inspectorTab === 'settings' }" @click="inspectorTab = 'settings'"><Settings2 :size="15" /> Bot 设置</button></div>
+      <div class="inspector-tabs"><button :class="{ active: inspectorTab === 'knowledge' }" @click="inspectorTab = 'knowledge'"><BookOpen :size="15" /> 知识库</button><button :class="{ active: inspectorTab === 'memory' }" @click="inspectorTab = 'memory'; void loadMemories()"><Brain :size="15" /> 记忆</button><button :class="{ active: inspectorTab === 'settings' }" @click="inspectorTab = 'settings'"><Settings2 :size="15" /> 设置</button></div>
       <template v-if="inspectorTab === 'knowledge'">
         <div class="panel-heading"><div><h2>知识库</h2></div><span class="count-pill">{{ documents.length }}</span></div>
-        <label class="dropzone" :class="{ disabled: !selectedBot || busy }"><input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="!selectedBot || busy" @change="upload"><span class="upload-icon"><Plus :size="19" /></span><strong>导入文档</strong><small>TXT · MD · CSV · JSON · PDF · DOCX</small><span class="drop-action">选择文件</span></label>
+        <label class="dropzone" :class="{ disabled: !selectedBot || busy }"><input type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="!selectedBot || busy" @change="upload"><span class="upload-icon"><Plus :size="19" /></span><strong>上传文档</strong></label>
         <div v-if="progress && !selectedConversation" class="panel-progress">{{ progress }}</div>
         <div class="document-list">
           <article v-for="doc in documents" :key="doc.id" class="document-card">
@@ -561,6 +609,11 @@ onBeforeUnmount(() => events?.close())
           <div v-if="!selectedBot" class="empty-panel"><BotIcon :size="21" /><strong>选择一个 Bot</strong></div>
         </div>
       </template>
+      <template v-else-if="inspectorTab === 'memory'">
+        <div class="panel-heading"><div><h2>长期记忆</h2></div><span class="count-pill">{{ memories.length }}</span></div>
+        <form v-if="selectedBot" class="memory-form" @submit.prevent="addMemory"><textarea v-model="memoryDraft" rows="3" maxlength="1000" aria-label="记忆内容" placeholder="写下需要跨会话保留的信息"></textarea><button class="primary-button" :disabled="busy || !memoryDraft.trim()"><Plus :size="15" /> 保存</button></form>
+        <div class="memory-list"><article v-for="memory in memories" :key="memory.id" class="memory-item"><p>{{ memory.content }}</p><button class="small-icon-button danger-hover" type="button" title="删除记忆" aria-label="删除记忆" :disabled="busy" @click="removeMemory(memory.id)"><Trash2 :size="15" /></button></article><div v-if="selectedBot && !memories.length" class="empty-panel"><Brain :size="21" /><strong>暂无记忆</strong></div><div v-if="!selectedBot" class="empty-panel"><BotIcon :size="21" /><strong>选择一个 Bot</strong></div></div>
+      </template>
       <template v-else>
         <div class="panel-heading"><div><h2>Bot 设置</h2></div><span v-if="currentBot" class="mode-badge" :class="draft.mode">{{ draft.mode === 'agent' ? 'Agent' : '聊天' }}</span></div>
         <form v-if="currentBot" class="settings-form" @submit.prevent="saveBot">
@@ -569,7 +622,7 @@ onBeforeUnmount(() => events?.close())
           <label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label>
           <div class="field-label">运行模式</div>
           <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
-          <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000" placeholder="为这个 Bot 设定稳定的行为规则"></textarea></label>
+          <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000"></textarea></label>
           <button class="primary-button save-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Check :size="16" /> 保存设置</button>
         </form>
         <div v-else class="empty-panel settings-empty"><Settings2 :size="21" /><strong>选择一个 Bot</strong></div>
