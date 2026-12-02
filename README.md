@@ -2,6 +2,27 @@
 
 一个支持多模型、工具调用和文档问答的 Bot 应用。可以为不同用途创建 Bot，分别配置模型、提示词和知识库，再在 Bot 下建立多个会话。提供 Web 界面和 Tauri 桌面客户端。
 
+## 界面预览
+
+截图来自本地运行页面，使用演示账号和示例文档；回答由离线模拟模型生成。
+
+**对话与来源引用**
+
+![Agent 对话与来源引用](assets/screenshots/chat.png)
+
+<details>
+<summary>查看知识库和长期记忆页面</summary>
+
+**文档知识库**
+
+![文档知识库](assets/screenshots/knowledge.png)
+
+**长期记忆**
+
+![长期记忆管理](assets/screenshots/memory.png)
+
+</details>
+
 ## 项目流程
 
 ### 服务之间如何配合
