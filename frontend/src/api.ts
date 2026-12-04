@@ -1,5 +1,5 @@
 export interface User { id: string; username: string; role: string }
-export interface Bot { id: string; name: string; systemPrompt: string; defaultModel: string; mode: 'chat'|'agent'; tools: string[]; modelSource: string }
+export interface Bot { id: string; name: string; systemPrompt: string; defaultModel: string; mode: 'chat'|'agent'; tools: string[]; modelSource: string; reviewBotId: string | null }
 export interface Conversation { id: string; botId: string; title: string }
 export interface Message { id: number; role: string; content: string }
 export interface Turn { id: string; status: string; error: string }

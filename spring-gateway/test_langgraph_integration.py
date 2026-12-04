@@ -36,6 +36,22 @@ class Upstream(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if request["model"] == "review-native":
+            evidence = json.loads(request["messages"][-1]["content"])
+            if "review-failure" in evidence["question"]:
+                self.send_response(503)
+                self.end_headers()
+                return
+            payload = json.dumps({"id": "review", "object": "chat.completion", "model": "review-native",
+                                  "choices": [{"index": 0, "message": {"role": "assistant",
+                                               "content": "Reviewed: the mascot is the cobalt fox [来源1]."},
+                                               "finish_reason": "stop"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if request["model"] == "fail-native":
             payload = b'{"error":"temporary"}'
             self.send_response(503)

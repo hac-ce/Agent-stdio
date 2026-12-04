@@ -40,7 +40,7 @@ public class BotDataService {
 
     public List<Bot> bots(Authentication auth) {
         try (Connection db = open(auth); var query = db.prepareStatement(
-                "SELECT id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source FROM bots ORDER BY created_at DESC")) {
+                "SELECT id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source,review_bot_id FROM bots ORDER BY created_at DESC")) {
             try (var rows = query.executeQuery()) {
                 List<Bot> result = new ArrayList<>();
                 while (rows.next()) result.add(bot(rows));
@@ -65,7 +65,9 @@ public class BotDataService {
         String id = UUID.randomUUID().toString();
         long now = System.currentTimeMillis();
         try (Connection db = open(auth); var insert = db.prepareStatement(
-                "INSERT INTO bots(id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source) VALUES(?,?,?,?,?,?,?,?,?)")) {
+                "INSERT INTO bots(id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source,review_bot_id) VALUES(?,?,?,?,?,?,?,?,?,?)")) {
+            db.setAutoCommit(false);
+            String reviewerId = validateReviewer(db, id, input.reviewBotId());
             insert.setString(1, id);
             insert.setString(2, input.name().trim());
             insert.setString(3, input.systemPrompt() == null ? "" : input.systemPrompt());
@@ -75,15 +77,18 @@ public class BotDataService {
             insert.setLong(7, now);
             insert.setLong(8, now);
             insert.setString(9, source);
+            insert.setString(10, reviewerId);
             insert.executeUpdate();
+            db.commit();
             return new Bot(id, input.name().trim(), input.systemPrompt() == null ? "" : input.systemPrompt(),
-                    input.defaultModel() == null ? "" : input.defaultModel().trim(), mode, tools, now, now, source);
+                    input.defaultModel() == null ? "" : input.defaultModel().trim(), mode, tools, now, now, source, reviewerId);
         } catch (SQLException e) { throw unavailable(e); }
     }
 
     public Bot updateBot(Authentication auth, String id, BotInput input) {
         validateBot(input);
         try (Connection db = open(auth)) {
+            db.setAutoCommit(false);
             Bot existing = requireBot(db, id);
             String mode = input.mode() == null ? existing.mode() : input.mode();
             List<String> requestedTools = input.tools() == null ? List.of() : input.tools();
@@ -91,8 +96,10 @@ public class BotDataService {
             validateModeAndTools(mode, requestedTools);
             List<String> tools = toolsForMode(mode);
             validateSource(source);
+            String reviewerId = input.reviewBotId() == null ? existing.reviewBotId()
+                    : validateReviewer(db, id, input.reviewBotId());
             try (var update = db.prepareStatement(
-                    "UPDATE bots SET name=?,system_prompt=?,default_model=?,mode=?,tools_json=?,updated_at=?,model_source=? WHERE id=?")) {
+                    "UPDATE bots SET name=?,system_prompt=?,default_model=?,mode=?,tools_json=?,updated_at=?,model_source=?,review_bot_id=? WHERE id=?")) {
                 update.setString(1, input.name().trim());
                 update.setString(2, input.systemPrompt() == null ? "" : input.systemPrompt());
                 update.setString(3, input.defaultModel() == null ? "" : input.defaultModel().trim());
@@ -100,10 +107,13 @@ public class BotDataService {
                 update.setString(5, toolsJson(tools));
                 update.setLong(6, System.currentTimeMillis());
                 update.setString(7, source);
-                update.setString(8, id);
+                update.setString(8, reviewerId);
+                update.setString(9, id);
                 update.executeUpdate();
             }
-            return requireBot(db, id);
+            Bot updated = requireBot(db, id);
+            db.commit();
+            return updated;
         } catch (SQLException e) { throw unavailable(e); }
     }
 
@@ -126,6 +136,7 @@ public class BotDataService {
                      var conversations = db.prepareStatement("DELETE FROM conversations WHERE bot_id=?");
                      var summaries = db.prepareStatement("DELETE FROM conversation_summaries WHERE conversation_id IN (SELECT id FROM conversations WHERE bot_id=?)");
                      var memories = db.prepareStatement("DELETE FROM bot_memories WHERE bot_id=?");
+                     var reviewerLinks = db.prepareStatement("UPDATE bots SET review_bot_id=NULL WHERE review_bot_id=?");
                      var bot = db.prepareStatement("DELETE FROM bots WHERE id=?")) {
                     sources.setString(1, id); sources.executeUpdate();
                     toolCalls.setString(1, id); toolCalls.executeUpdate();
@@ -135,6 +146,7 @@ public class BotDataService {
                     summaries.setString(1,id);summaries.executeUpdate();
                     conversations.setString(1, id); conversations.executeUpdate();
                     memories.setString(1, id); memories.executeUpdate();
+                    reviewerLinks.setString(1, id); reviewerLinks.executeUpdate();
                     bot.setString(1, id); bot.executeUpdate();
                 }
                 db.commit();
@@ -299,9 +311,14 @@ public class BotDataService {
         Collections.reverse(recent);
         String summary = updateExtractiveSummary(db, conversationId, oldestIncluded);
         String model = conversation.model().isBlank() ? bot.defaultModel() : conversation.model();
+        ReviewSnapshot review = null;
+        if (bot.reviewBotId() != null) {
+            Bot reviewer = requireBot(db, bot.reviewBotId());
+            review = new ReviewSnapshot(reviewer.defaultModel(), reviewer.systemPrompt(), reviewer.modelSource());
+        }
         try {
             return json.writeValueAsString(new ContextSnapshot(bot.id(), conversationId, model, bot.systemPrompt(), recent,
-                    bot.mode(), toolsForMode(bot.mode()), bot.modelSource(),summary));
+                    bot.mode(), toolsForMode(bot.mode()), bot.modelSource(), summary, review));
         } catch (JsonProcessingException e) { throw new SQLException("Cannot serialize chat context", e); }
     }
 
@@ -437,7 +454,9 @@ public class BotDataService {
                     if (!rows.next() || !rows.getString(1).equals("running"))
                         throw new ResponseStatusException(HttpStatus.CONFLICT, "Chat turn is not running");
                     ContextSnapshot context = json.readValue(rows.getString(2), ContextSnapshot.class);
-                    if (!context.mode().equals("agent") || !context.tools().contains(name))
+                    boolean allowed = name.equals("bot_review") ? context.review() != null
+                            : context.mode().equals("agent") && context.tools().contains(name);
+                    if (!allowed)
                         throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Tool is not enabled for this Bot");
                 }
             }
@@ -598,13 +617,23 @@ public class BotDataService {
     }
 
     private Bot requireBot(Connection db, String id) throws SQLException {
-        try (var query = db.prepareStatement("SELECT id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source FROM bots WHERE id=?")) {
+        try (var query = db.prepareStatement("SELECT id,name,system_prompt,default_model,mode,tools_json,created_at,updated_at,model_source,review_bot_id FROM bots WHERE id=?")) {
             query.setString(1, id);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Bot not found");
                 return bot(rows);
             }
         }
+    }
+
+    private String validateReviewer(Connection db, String botId, String reviewerId) throws SQLException {
+        if (reviewerId == null || reviewerId.isEmpty()) return null;
+        if (botId.equals(reviewerId))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "A Bot cannot review itself");
+        Bot reviewer = requireBot(db, reviewerId);
+        if (reviewer.defaultModel().isBlank())
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The review Bot needs a default model");
+        return reviewer.id();
     }
 
     private static Conversation requireConversation(Connection db, String botId, String id) throws SQLException {
@@ -666,7 +695,7 @@ public class BotDataService {
         try {
             List<String> tools = json.readValue(row.getString(6), new TypeReference<>() {});
             return new Bot(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                    row.getString(5), List.copyOf(tools), row.getLong(7), row.getLong(8), row.getString(9));
+                    row.getString(5), List.copyOf(tools), row.getLong(7), row.getLong(8), row.getString(9), row.getString(10));
         } catch (JsonProcessingException e) { throw new SQLException("Cannot decode Bot tools", e); }
     }
     private static Conversation conversation(ResultSet row) throws SQLException {
@@ -677,23 +706,25 @@ public class BotDataService {
     }
 
     public record BotInput(String name, String systemPrompt, String defaultModel, String mode, List<String> tools,
-                           String modelSource) {
+                           String modelSource, String reviewBotId) {
         public BotInput(String name, String systemPrompt, String defaultModel) {
-            this(name, systemPrompt, defaultModel, "chat", List.of(), "account_pool");
+            this(name, systemPrompt, defaultModel, "chat", List.of(), "account_pool", null);
         }
         public BotInput(String name, String systemPrompt, String defaultModel, String mode, List<String> tools) {
-            this(name, systemPrompt, defaultModel, mode, tools, "account_pool");
+            this(name, systemPrompt, defaultModel, mode, tools, "account_pool", null);
         }
     }
     public record Bot(String id, String name, String systemPrompt, String defaultModel,
-                      String mode, List<String> tools, long createdAt, long updatedAt, String modelSource) {}
+                      String mode, List<String> tools, long createdAt, long updatedAt, String modelSource, String reviewBotId) {}
     public record ConversationInput(String title) {}
     public record Conversation(String id, String botId, String title, String model, long createdAt, long updatedAt) {}
     public record MessageInput(String role, String content) {}
     public record Message(long id, String conversationId, String role, String content, long createdAt) {}
     public record ContextMessage(String role, String content) {}
+    public record ReviewSnapshot(String model, String systemPrompt, String modelSource) {}
     public record ContextSnapshot(String botId, String conversationId, String model, String systemPrompt,
-                                  List<ContextMessage> messages, String mode, List<String> tools, String modelSource, String summary) {
+                                  List<ContextMessage> messages, String mode, List<String> tools, String modelSource,
+                                  String summary, ReviewSnapshot review) {
         public ContextSnapshot {
             mode = mode == null ? "chat" : mode;
             tools = tools == null ? List.of() : List.copyOf(tools);

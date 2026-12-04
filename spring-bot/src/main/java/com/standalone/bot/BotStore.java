@@ -62,17 +62,19 @@ public class BotStore {
                 statement.execute("PRAGMA busy_timeout = 5000");
                 statement.execute("SELECT COUNT(*) FROM sqlite_master");
                 statement.execute("CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, system_prompt TEXT NOT NULL DEFAULT '', default_model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT 'account_pool', mode TEXT NOT NULL DEFAULT 'chat', tools_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
-                boolean hasMode = false, hasTools = false, hasSource = false;
+                boolean hasMode = false, hasTools = false, hasSource = false, hasReviewer = false;
                 try (var columns = statement.executeQuery("PRAGMA table_info(bots)")) {
                     while (columns.next()) {
                         if (columns.getString("name").equals("mode")) hasMode = true;
                         if (columns.getString("name").equals("tools_json")) hasTools = true;
                         if (columns.getString("name").equals("model_source")) hasSource = true;
+                        if (columns.getString("name").equals("review_bot_id")) hasReviewer = true;
                     }
                 }
                 if (!hasMode) statement.execute("ALTER TABLE bots ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat'");
                 if (!hasTools) statement.execute("ALTER TABLE bots ADD COLUMN tools_json TEXT NOT NULL DEFAULT '[]'");
                 if (!hasSource) statement.execute("ALTER TABLE bots ADD COLUMN model_source TEXT NOT NULL DEFAULT 'account_pool'");
+                if (!hasReviewer) statement.execute("ALTER TABLE bots ADD COLUMN review_bot_id TEXT");
                 statement.execute("CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
                 statement.execute("CREATE INDEX IF NOT EXISTS conversations_bot ON conversations(bot_id, updated_at)");
                 statement.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at INTEGER NOT NULL)");

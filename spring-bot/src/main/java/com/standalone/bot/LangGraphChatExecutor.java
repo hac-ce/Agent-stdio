@@ -18,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Executes Spring-owned chat turns through the loopback LangGraph service. */
 @Service
@@ -74,10 +75,22 @@ public class LangGraphChatExecutor {
             String question = context.messages().getLast().content();
             KnowledgeService.Context retrieved = knowledge.retrieve(userId, botId, question, turnId);
             String externalContext = retrieved.prompt() + "\n" + memories.context(userId, botId);
+            ReviewRequest review = null;
+            if (context.review() != null) {
+                var reviewer = context.review();
+                try {
+                    var reviewerRoute = sources.resolve(userId, reviewer.modelSource(), reviewer.model());
+                    review = new ReviewRequest(reviewer.model(), reviewer.systemPrompt(),
+                            new Gateway(reviewerRoute.baseUrl(), reviewerRoute.apiKey()), retrieved.prompt(),
+                            retrieved.sources().stream().map(KnowledgeService.Source::label).toList());
+                } catch (ResponseStatusException e) {
+                    data.recordToolCall(userId, botId, conversationId, turnId, "bot_review", false);
+                }
+            }
             var body = new SpringRequest(userId, context.botId(), context.conversationId(), model,
                     context.systemPrompt(), externalContext, context.summary(), context.messages(),
                     context.mode().equals("agent") ? context.tools() : List.of(),
-                    new Gateway(route.baseUrl(), route.apiKey()));
+                    new Gateway(route.baseUrl(), route.apiKey()), review);
             HttpRequest request = HttpRequest.newBuilder(agentEndpoint)
                     .timeout(Duration.ofSeconds(150))
                     .header("Authorization", "Bearer " + agentToken)
@@ -141,6 +154,7 @@ public class LangGraphChatExecutor {
     public void shutdown() { workers.shutdownNow(); }
 
     private record Gateway(String baseUrl, String apiKey) {}
+    private record ReviewRequest(String model, String system, Gateway gateway, String evidence, List<String> sourceLabels) {}
     private record SpringRequest(String userId, String botId, String conversationId, String model, String system, String ragContext, String summary,
-            List<BotDataService.ContextMessage> messages, List<String> tools, Gateway gateway) {}
+            List<BotDataService.ContextMessage> messages, List<String> tools, Gateway gateway, ReviewRequest review) {}
 }

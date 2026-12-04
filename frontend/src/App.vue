@@ -13,6 +13,7 @@ import { api, apiUrl, login, type Bot, type Conversation, type KnowledgeDocument
 const toolLabels: Record<string, string> = {
   current_time: '时区时间', calculate: '精确计算', convert_units: '单位换算',
   date_difference: '日期计算', web_search: '网页搜索', workspace_file: '工作区文件', remember: '长期记忆',
+  bot_review: 'Bot 审阅',
 }
 
 const user = ref<User | null>(null)
@@ -47,6 +48,7 @@ const messagesElement = ref<HTMLElement | null>(null)
 const composerFileInput = ref<HTMLInputElement | null>(null)
 const draft = reactive({
   name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent',
+  reviewBotId: '',
 })
 let events: EventSource | null = null
 let monitoredTurn = ''
@@ -141,11 +143,11 @@ async function reloadBots() {
 function syncDraft(bot: Bot | null) {
   Object.assign(draft, bot ? {
     name: bot.name, systemPrompt: bot.systemPrompt, defaultModel: bot.defaultModel,
-    modelSource: bot.modelSource, mode: bot.mode,
+    modelSource: bot.modelSource, mode: bot.mode, reviewBotId: bot.reviewBotId || '',
   } : {
     name: '', systemPrompt: '请准确回答；使用知识库时标注来源。',
     defaultModel: modelSources.value[0]?.models[0] || '', modelSource: modelSources.value[0]?.id || 'account_pool',
-    mode: 'chat',
+    mode: 'chat', reviewBotId: '',
   })
 }
 
@@ -571,7 +573,7 @@ onBeforeUnmount(() => events?.close())
             </article>
             <div v-if="progress" class="thinking-row"><span class="thinking-dots"><i></i><i></i><i></i></span><span>{{ progress }}</span></div>
             <section v-if="toolCalls.length" class="activity-log">
-              <div class="activity-heading"><Activity :size="14" /><strong>Agent 执行</strong></div>
+              <div class="activity-heading"><Activity :size="14" /><strong>执行记录</strong></div>
               <div v-for="call in toolCalls" :key="call.id" class="activity-item"><span class="activity-check" :class="{ failed: !call.ok }"><Check v-if="call.ok" :size="12" /><X v-else :size="12" /></span><span>{{ toolLabel(call.name) }}</span><small>{{ call.ok ? '已完成' : '失败' }}</small></div>
             </section>
             <section v-if="sources.length" class="source-panel">
@@ -620,6 +622,10 @@ onBeforeUnmount(() => events?.close())
           <label>名称<input v-model="draft.name" maxlength="60" required></label>
           <label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label>
           <label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label>
+          <label>审阅 Bot<select v-model="draft.reviewBotId">
+            <option value="">不启用审阅</option>
+            <option v-for="bot in bots.filter(item => item.id !== currentBot?.id && item.defaultModel)" :key="bot.id" :value="bot.id">{{ bot.name }}</option>
+          </select></label>
           <div class="field-label">运行模式</div>
           <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
           <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000"></textarea></label>

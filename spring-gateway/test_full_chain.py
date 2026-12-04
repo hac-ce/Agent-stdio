@@ -69,7 +69,7 @@ def main():
             gateway_config = temp / "gateway.json"
             gateway_config.write_text(json.dumps({
                 "keys": [{"id": "alice", "ownerUserId": "smoke-owner", "secretEnv": "SMOKE_GATEWAY_KEY",
-                          "enabled": True, "models": ["smoke-model"], "requestsPerMinute": 20,
+                          "enabled": True, "models": ["smoke-model", "review-model"], "requestsPerMinute": 20,
                           "maxRequestsTotal": 40}],
                 "providers": [
                     {"id": "first", "baseUrl": f"http://127.0.0.1:{providers[0].server_port}/v1",
@@ -78,7 +78,9 @@ def main():
                      "apiKeyEnv": "SMOKE_PROVIDER_2_KEY", "enabled": True}],
                 "routes": [{"keyId": "alice", "model": "smoke-model", "candidates": [
                     {"provider": "first", "upstreamModel": "fail-native"},
-                    {"provider": "second", "upstreamModel": "success-native"}]}]
+                    {"provider": "second", "upstreamModel": "success-native"}]},
+                    {"keyId": "alice", "model": "review-model", "candidates": [
+                        {"provider": "second", "upstreamModel": "review-native"}]}]
             }), encoding="utf-8")
             sources = temp / "sources.json"
             sources.write_text("{}", encoding="utf-8")
@@ -140,12 +142,12 @@ def main():
                 user_id = client.get("/api/me").json()["id"]
                 assert user_id
                 sources.write_text(json.dumps({user_id: [{"id": "account_pool",
-                    "models": ["smoke-model"], "baseUrl": f"http://127.0.0.1:{gateway_port}/v1",
+                    "models": ["smoke-model", "review-model"], "baseUrl": f"http://127.0.0.1:{gateway_port}/v1",
                     "apiKeyEnv": "SMOKE_GATEWAY_KEY"}]}), encoding="utf-8")
                 csrf = client.get("/api/csrf").json()
                 headers = {csrf["headerName"]: csrf["token"]}
                 directory = client.get("/api/bot-data/model-sources")
-                assert directory.status_code == 200 and directory.json()[0]["models"] == ["smoke-model"]
+                assert directory.status_code == 200 and directory.json()[0]["models"] == ["smoke-model", "review-model"]
                 assert "smoke-gateway-key" not in directory.text
                 bot = client.post("/api/bot-data/bots", headers=headers, json={
                     "name": "Smoke Agent", "defaultModel": "smoke-model", "modelSource": "account_pool",
@@ -377,6 +379,61 @@ def main():
                     time.sleep(0.1)
                 assert invalid_turn["status"] == "error", invalid_turn
                 assert not any(message["content"] == "Unsupported [来源9]." for message in client.get(base + "/messages").json())
+                bot_path = f"/api/bot-data/bots/{bot_id}"
+                reviewer = client.post("/api/bot-data/bots", headers=headers, json={
+                    "name": "Evidence reviewer", "systemPrompt": "Check the evidence carefully.",
+                    "defaultModel": "review-model", "mode": "agent",
+                })
+                assert reviewer.status_code == 201, reviewer.text
+                reviewer_id = reviewer.json()["id"]
+                main_config = {"name": "Smoke Agent", "mode": "agent", "defaultModel": "smoke-model"}
+                assert client.put(bot_path, headers=headers, json=main_config | {
+                    "reviewBotId": bot_id,
+                }).status_code == 400
+                with httpx.Client(base_url=f"http://127.0.0.1:{bot_port}", follow_redirects=False) as other:
+                    token = other.get("/api/csrf").json()
+                    other.post("/login", data={"username": "bob", "password": "other-password-long",
+                                               token["parameterName"]: token["token"]})
+                    token = other.get("/api/csrf").json()
+                    assert other.post("/api/bot-data/bots", headers={token["headerName"]: token["token"]},
+                                      json=main_config | {"reviewBotId": reviewer_id}).status_code == 404
+                configured = client.put(bot_path, headers=headers, json=main_config | {"reviewBotId": reviewer_id})
+                assert configured.status_code == 200 and configured.json()["reviewBotId"] == reviewer_id
+                assert client.post(bot_path + "/memories", headers=headers, json={
+                    "content": "private-main-memory",
+                }).status_code == 201
+                for question, expected, review_ok in [
+                    ("What is the mascot?", "Reviewed: the mascot is the cobalt fox [来源1].", True),
+                    ("What is the mascot? review-failure", "The mascot is cobalt fox [来源1].", False),
+                ]:
+                    conversation = client.post(bot_path + "/conversations", headers=headers,
+                                               json={"title": "Evidence review"})
+                    assert conversation.status_code == 201, conversation.text
+                    review_base = bot_path + "/conversations/" + conversation.json()["id"]
+                    chat = client.post(review_base + "/chat", headers=headers, json={
+                        "text": question, "requestId": secrets.token_hex(16),
+                    })
+                    assert chat.status_code == 201, chat.text
+                    turn_path = review_base + "/turns/" + chat.json()["id"]
+                    for _ in range(150):
+                        state = client.get(turn_path).json()
+                        if state["status"] in ("done", "error"):
+                            break
+                        time.sleep(0.1)
+                    assert state["status"] == "done", state
+                    assert client.get(review_base + "/messages").json()[-1]["content"] == expected
+                    assert any(call["name"] == "bot_review" and call["ok"] == review_ok
+                               for call in client.get(turn_path + "/tools").json())
+                reviews = [request for _, request in Upstream.calls if request["model"] == "review-native"]
+                assert len(reviews) == 2
+                for call in reviews:
+                    assert not call.get("tools")
+                    assert "Check the evidence carefully." in call["messages"][0]["content"]
+                    evidence = json.loads(call["messages"][1]["content"])
+                    assert "cobalt fox" in evidence["evidence"] and "cobalt fox" in evidence["draft"]
+                    assert "private-main-memory" not in evidence["evidence"]
+                assert client.delete("/api/bot-data/bots/" + reviewer_id, headers=headers).status_code == 204
+                assert client.get(bot_path).json()["reviewBotId"] is None
                 assert client.delete(f"/api/bot-data/bots/{bot_id}", headers=headers).status_code == 204
                 after_bot_delete = subprocess.check_output([docker, "exec", container, "psql", "-U", "bot_rag",
                     "-d", "bot_rag", "-Atc", "SELECT count(*) FROM rag_documents"], text=True).strip()
@@ -386,6 +443,7 @@ def main():
                 print("PASS: atomic replacement creates a new document ID and invalid citations fail")
                 print("PASS: another user cannot read Bot documents or turn sources")
                 print("PASS: deleting a Bot removes its pgvector documents")
+                print("PASS: reviewer routing, scoped evidence, fallback and ownership")
                 print("PASS: Spring login/Bot -> LangGraph calculate/conversion -> Spring gateway failover -> saved replies")
     except Exception:
         for log_path in log_paths:
