@@ -179,5 +179,45 @@ class McpTest(unittest.TestCase):
         self.assertFalse(self.log.exists())
 
 
+class BuiltinToolsTest(unittest.TestCase):
+    """Stateless helpers in the bundled MCP server, and the SSRF guard on fetch_url."""
+
+    def test_date_time_and_text_helpers(self):
+        import mcp_tools as t
+        self.assertEqual(t.date_add("2026-12-14", 30), "2027-01-13 (Wednesday)")
+        self.assertTrue(t.convert_timezone("2026-12-14 09:30", "Asia/Shanghai", "UTC").startswith("2026-12-14 01:30:00 UTC"))
+        with self.assertRaises(ValueError):
+            t.convert_timezone("2026-12-14 09:30", "Mars/Olympus", "UTC")
+        self.assertEqual(t.encode_text("a b&c", "url_encode"), "a%20b%26c")
+        self.assertEqual(t.encode_text(t.encode_text("你好", "base64_encode"), "base64_decode"), "你好")
+        self.assertEqual(t.encode_text("abc", "sha256")[:8], "ba7816bf")
+        self.assertIn("-b\n+B", t.text_diff("a\nb", "a\nB"))
+        self.assertEqual(t.json_query('{"a": {"items": [1, {"name": "x"}]}}', "a.items[1].name"), '"x"')
+        with self.assertRaises(ValueError):
+            t.json_query('{"a": 1}', "a.b")
+
+    def test_html_is_reduced_to_readable_text(self):
+        import mcp_tools as t
+        title, text = t.html_to_text("<html><head><title>T</title><script>evil()</script></head>"
+                                     "<body><h1>Head</h1><p>One&amp;two</p><style>x{}</style></body></html>")
+        self.assertEqual(title, "T")
+        self.assertEqual(text, "Head\nOne&two")
+
+    def test_fetch_url_only_reaches_public_addresses(self):
+        import mcp_tools as t
+        for url in ["http://127.0.0.1/", "http://localhost/", "http://[::1]/", "http://10.1.2.3/",
+                    "http://169.254.169.254/latest/meta-data", "http://192.168.1.1/", "http://[::ffff:127.0.0.1]/",
+                    "file:///etc/passwd", "ftp://example.com/", "http://user:pw@example.com/",
+                    "http://example.com:8080/"]:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                asyncio.run(t.check_public_url(url))
+
+    def test_fetch_url_needs_approval_and_others_do_not(self):
+        server = mcp_registry.builtin_server()
+        self.assertEqual(server.sensitive, frozenset({"fetch_url"}))
+        self.assertEqual(set(server.tools), {"date_difference", "date_add", "convert_timezone", "encode_text",
+                                             "text_diff", "json_query", "fetch_url"})
+
+
 if __name__ == "__main__":
     unittest.main()

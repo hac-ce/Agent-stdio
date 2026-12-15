@@ -60,6 +60,26 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Runs model-written Python / shell code. Reachable only from langgraph-agent over the internal
+  # `sandbox` network (no internet, no database); see code-sandbox/sandbox_server.py for the layers.
+  # Keep these limits in sync with code-sandbox/test_sandbox.py.
+  code-sandbox:
+    build:
+      context: .
+      dockerfile: code-sandbox/Dockerfile
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=64m,mode=711
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1
+    networks: [sandbox]
+    restart: unless-stopped
+
   langgraph-agent:
     build:
       context: .
@@ -68,8 +88,10 @@ services:
     environment:
       AGENT_GATEWAY_HOST: spring-gateway
       AGENT_CHECKPOINT_ROOT: /checkpoints
-      # Optional: copy deploy/mcp/mcp-servers.example.json to mcp-servers.json and set
-      # MCP_SERVERS_FILE=/config/mcp/mcp-servers.json plus MCP_ALLOWED_HOSTS in deploy/deploy.env.
+      # Extra MCP servers (the code sandbox among them): copy deploy/mcp/mcp-servers.example.json to
+      # mcp-servers.json and set MCP_SERVERS_FILE=/config/mcp/mcp-servers.json in deploy/deploy.env.
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-code-sandbox}
+    networks: [default, sandbox]
     volumes:
       - ./deploy/mcp:/config/mcp:ro
       - model_cache:/models
@@ -77,6 +99,7 @@ services:
       - agent_checkpoints:/checkpoints
     depends_on:
       - spring-gateway
+      - code-sandbox
     restart: unless-stopped
 
   spring-bot:
@@ -135,3 +158,7 @@ volumes:
   model_cache:
   bot_workspaces:
   agent_checkpoints:
+
+networks:
+  sandbox:
+    internal: true

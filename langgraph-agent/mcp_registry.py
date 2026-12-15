@@ -16,7 +16,8 @@ File format:
   {"name": "tickets", "transport": "streamable_http", "url": "http://mcp-tickets:8000/mcp",
    "tools": ["search_tickets", "create_ticket"], "sensitive": ["create_ticket"], "timeoutSeconds": 20}
 ]}
-The bundled `builtin` server (mcp_tools.py, read-only date tool) is always available.
+The bundled `builtin` server (mcp_tools.py: date, time zone, encoding, diff, JSON and fetch_url) is always
+available; code execution is offered by the isolated code-sandbox server (see code-sandbox/).
 """
 
 from __future__ import annotations
@@ -80,9 +81,15 @@ _cache = _Cache()
 _lock = asyncio.Lock()
 
 
+# fetch_url reaches the internet, so every call is approved by the user (it could leak data in a URL).
+BUILTIN_TOOLS = ("date_difference", "date_add", "convert_timezone", "encode_text", "text_diff", "json_query",
+                 "fetch_url")
+
+
 def builtin_server() -> Server:
     return Server(name="builtin", transport="stdio", command=sys.executable,
-                  args=(str(Path(__file__).resolve().with_name("mcp_tools.py")),), tools=("date_difference",))
+                  args=(str(Path(__file__).resolve().with_name("mcp_tools.py")),), tools=BUILTIN_TOOLS,
+                  sensitive=frozenset({"fetch_url"}), timeout=20.0)
 
 
 def _allowed_host(host: str | None) -> bool:

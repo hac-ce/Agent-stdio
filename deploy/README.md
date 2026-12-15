@@ -25,7 +25,11 @@ docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml ps
 
 ## 外部工具（MCP）
 
-管理员在 `deploy/mcp/mcp-servers.json` 登记 MCP 服务（格式见 `mcp-servers.example.json`），并在 `deploy/deploy.env` 设置 `MCP_SERVERS_FILE=/config/mcp/mcp-servers.json`；HTTP 服务的主机名必须写进 `MCP_ALLOWED_HOSTS`（逗号分隔，只允许内部服务名）。每个服务用 `tools` 列出允许暴露的工具，服务端多出来的工具会被忽略；`sensitive` 中的工具有副作用，每次调用前都会在页面上请用户确认。用户只能在 Bot 设置里从登记过的工具中勾选，不能自己填写命令或地址。内置的 `builtin/date_difference` 始终可用。
+管理员在 `deploy/mcp/mcp-servers.json` 登记 MCP 服务（格式见 `mcp-servers.example.json`），并在 `deploy/deploy.env` 设置 `MCP_SERVERS_FILE=/config/mcp/mcp-servers.json`；HTTP 服务的主机名必须写进 `MCP_ALLOWED_HOSTS`（逗号分隔，只允许内部服务名）。每个服务用 `tools` 列出允许暴露的工具，服务端多出来的工具会被忽略；`sensitive` 中的工具有副作用，每次调用前都会在页面上请用户确认。用户只能在 Bot 设置里从登记过的工具中勾选，不能自己填写命令或地址。
+
+内置服务 `builtin` 始终可用：日期差、日期加减、时区换算、编码/哈希、文本对比、JSON 校验与取值，以及 `fetch_url` 读取网页。`fetch_url` 只访问公网地址（请求前、每次重定向、实际连接的地址都会检查，只允许 80/443 端口），并且每次调用都需要用户确认，防止被注入的指令把数据拼进 URL 带出去。
+
+代码执行由独立的 `code-sandbox` 容器提供（`run_python`、`run_shell`），把示例配置复制为 `mcp-servers.json` 并设置 `MCP_SERVERS_FILE` 即可启用。隔离分两层：容器只连在 `internal` 网络上（不能上网、访问不到数据库和 Spring），根文件系统只读，只保留启动子进程所需的 6 项 Linux 权限；每次执行换一个独立的低权限 uid 和临时目录，限制 CPU 8 秒、内存 256 MB、文件 8 MB、16 个进程，10 秒超时后结束该 uid 的全部进程并删除目录。`python code-sandbox/test_sandbox.py` 在真实容器里逐项验证这些限制，结果见 `docs/MCP_TOOLS_SANDBOX.md`。
 
 ## RAG 模型与混合检索
 
