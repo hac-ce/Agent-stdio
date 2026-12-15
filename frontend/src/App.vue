@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
+import McpToolPicker from './McpToolPicker.vue'
 import {
   Activity, ArrowDown, BookOpen, Bot as BotIcon, Check, FolderOpen,
   FileText, LogOut, Menu, MessageSquare, Brain, Trash2,
@@ -678,14 +679,7 @@ onBeforeUnmount(() => events?.close())
           </select></label>
           <div class="field-label">运行模式</div>
           <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
-          <fieldset v-if="draft.mode === 'agent' && mcpCatalog.length" class="mcp-tools">
-            <legend class="field-label">外部工具（MCP）</legend>
-            <label v-for="tool in mcpCatalog" :key="tool.id" class="mcp-tool" :title="tool.description">
-              <input v-model="draft.mcpTools" type="checkbox" :value="tool.id">
-              <span><code>{{ tool.id.slice(4) }}</code><small>{{ tool.description }}</small></span>
-              <em v-if="tool.sensitive">需确认</em>
-            </label>
-          </fieldset>
+          <McpToolPicker v-if="draft.mode === 'agent' && mcpCatalog.length" v-model="draft.mcpTools" :catalog="mcpCatalog" />
           <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000"></textarea></label>
           <button class="primary-button save-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Check :size="16" /> 保存设置</button>
         </form>
@@ -702,6 +696,7 @@ onBeforeUnmount(() => events?.close())
         <label>名称<input v-model="draft.name" autofocus maxlength="60" placeholder="例如：研究助手" required></label>
         <div class="form-row"><label>模型来源<select v-model="draft.modelSource"><option v-for="source in modelSources" :key="source.id" :value="source.id">{{ source.id }}</option></select></label><label>默认模型<select v-model="draft.defaultModel" required><option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option></select></label></div>
         <div class="field-label">运行模式</div><div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+        <McpToolPicker v-if="draft.mode === 'agent' && mcpCatalog.length" v-model="draft.mcpTools" :catalog="mcpCatalog" />
         <label>系统提示词<textarea v-model="draft.systemPrompt" rows="4" maxlength="32000"></textarea></label>
         <footer><button type="button" class="secondary-button" @click="createOpen = false">取消</button><button class="primary-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Plus :size="15" /> 创建 Bot</button></footer>
       </form>
