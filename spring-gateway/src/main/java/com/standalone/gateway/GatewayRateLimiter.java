@@ -50,11 +50,20 @@ public class GatewayRateLimiter {
 
     public static class RateLimitExceeded extends ResponseStatusException {
         private final long retryAfter;
-        RateLimitExceeded(long retryAfter) {
-            super(HttpStatus.TOO_MANY_REQUESTS, "Gateway rate limit exceeded");
+        RateLimitExceeded(long retryAfter) { this(retryAfter, "Gateway rate limit exceeded"); }
+        RateLimitExceeded(long retryAfter, String reason) { this(HttpStatus.TOO_MANY_REQUESTS, retryAfter, reason); }
+        RateLimitExceeded(HttpStatus status, long retryAfter, String reason) {
+            super(status, reason);
             this.retryAfter = retryAfter;
         }
         public long retryAfter() { return retryAfter; }
+    }
+
+    static String keyHash(String keyId) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(keyId.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
     private String redisKey(String keyId) {

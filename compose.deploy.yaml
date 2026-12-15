@@ -67,9 +67,14 @@ services:
     env_file: deploy/deploy.env
     environment:
       AGENT_GATEWAY_HOST: spring-gateway
+      AGENT_CHECKPOINT_ROOT: /checkpoints
+      # Optional: copy deploy/mcp/mcp-servers.example.json to mcp-servers.json and set
+      # MCP_SERVERS_FILE=/config/mcp/mcp-servers.json plus MCP_ALLOWED_HOSTS in deploy/deploy.env.
     volumes:
+      - ./deploy/mcp:/config/mcp:ro
       - model_cache:/models
       - bot_workspaces:/workspace
+      - agent_checkpoints:/checkpoints
     depends_on:
       - spring-gateway
     restart: unless-stopped
@@ -94,7 +99,7 @@ services:
       RAG_PG_PASSWORD: ${RAG_PG_PASSWORD:?Set RAG_PG_PASSWORD in deploy/deploy.env}
       BOT_COOKIE_SAME_SITE: ${BOT_COOKIE_SAME_SITE:-none}
       BOT_COOKIE_SECURE: ${BOT_COOKIE_SECURE:-true}
-      RAG_VECTOR_DIMENSIONS: 384
+      RAG_VECTOR_DIMENSIONS: 768
     volumes:
       - bot_data:/data
       - ./deploy/config/model-sources.json:/config/model-sources.json:ro
@@ -129,3 +134,4 @@ volumes:
   rag_pg_data:
   model_cache:
   bot_workspaces:
+  agent_checkpoints:

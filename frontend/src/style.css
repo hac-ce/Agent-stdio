@@ -721,3 +721,11 @@ body { font-size:14px; line-height:1.5; -webkit-font-smoothing:antialiased; }
   .brand-copy strong { font-size:12px; }
   .composer-model-select select { max-width:112px; }
 }
+
+.mcp-tools { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
+.mcp-tool { display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 8px; padding: 8px 10px; border: 1px solid #e3e8e6; border-radius: 8px; cursor: pointer; }
+.mcp-tool input { margin-top: 2px; }
+.mcp-tool span { display: grid; gap: 2px; min-width: 0; }
+.mcp-tool small { color: #6b7774; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-tool em { color: #a5611c; font-size: 11px; font-style: normal; }
+.approval-arguments { color: #6b7774; overflow-wrap: anywhere; }

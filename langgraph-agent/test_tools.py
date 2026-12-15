@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -39,12 +40,13 @@ class AgentToolTests(unittest.TestCase):
 
     def test_date_difference_handles_order_and_invalid_input(self):
         self.assertEqual(
-            app.date_difference.func("2026-01-01", "2026-01-10"),
+            asyncio.run(app.date_difference.ainvoke({"start_date": "2026-01-01", "end_date": "2026-01-10"})),
             "9 calendar days; 2026-01-10 is after 2026-01-01.",
         )
-        self.assertIn("before", app.date_difference.func("2026-01-10", "2026-01-01"))
+        self.assertIn("before", asyncio.run(app.date_difference.ainvoke(
+            {"start_date": "2026-01-10", "end_date": "2026-01-01"})))
         with self.assertRaises(app.ToolException):
-            app.date_difference.func("not-a-date", "2026-01-01")
+            asyncio.run(app.date_difference.ainvoke({"start_date": "not-a-date", "end_date": "2026-01-01"}))
 
     def test_current_time_uses_requested_timezone(self):
         value = app.current_time.func("Asia/Shanghai")
@@ -82,7 +84,9 @@ class AgentToolTests(unittest.TestCase):
             tool = app.workspace_file_tool(user, bot)
             tool.invoke({"action": "mkdir", "path": "notes"})
             tool.invoke({"action": "write", "path": "notes/todo.md", "content": "private"})
-            self.assertEqual(tool.invoke({"action": "read", "path": "notes/todo.md"}), "private")
+            page = json.loads(tool.invoke({"action": "read", "path": "notes/todo.md"}))
+            self.assertEqual(page["content"], "private")
+            self.assertIsNone(page["next"])
             listing = tool.invoke({"action": "list", "path": "notes"})
             self.assertIn("todo.md", listing)
             self.assertNotEqual(Path(directory, user, bot).resolve(), Path(directory, user, other_bot).resolve())
@@ -131,10 +135,45 @@ class AgentToolTests(unittest.TestCase):
             self.assertFalse((workspace / "stolen.txt").exists())
             authorized = app.workspace_file_tool(user, bot, app.authorized_file_actions("请读取工作区文件 notes.txt"),
                                                   app.authorized_file_paths("请读取工作区文件 notes.txt"))
-            self.assertEqual(authorized.invoke({"action": "read", "path": "notes.txt"}), "private")
+            self.assertEqual(json.loads(authorized.invoke({"action": "read", "path": "notes.txt"}))["content"], "private")
             (workspace / "other.txt").write_text("other secret", encoding="utf-8")
             with self.assertRaises(app.ToolException):
                 authorized.invoke({"action": "read", "path": "other.txt"})
+
+    def test_read_pages_resume_long_utf8_lines_without_gaps(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"BOT_WORKSPACE_ROOT": directory}):
+            tool = app.workspace_file_tool(str(uuid.uuid4()), str(uuid.uuid4()))
+            content = "first\n" + '测\\"' * 2200 + "\nlast"
+            tool.invoke({"action": "write", "path": "pages.txt", "content": content})
+            request = {"action": "read", "path": "pages.txt", "max_lines": 1}
+            first = json.loads(tool.invoke(request))
+            self.assertEqual(first["next"], {"start_line": 2, "start_column": 1})
+            parts = [first["content"]]
+            position = first["next"]
+            for _ in range(10):
+                raw = tool.invoke(request | position)
+                self.assertLessEqual(len(raw.encode("utf-8")), app.TOOL_RESULT_BYTES)
+                page = json.loads(raw)
+                self.assertEqual(page["start_line"], position["start_line"])
+                self.assertEqual(page["start_column"], position["start_column"])
+                parts.append(page["content"])
+                position = page["next"]
+                if position is None:
+                    break
+            self.assertIsNone(position)
+            self.assertEqual("".join(parts), content)
+
+    def test_tool_budget_accounts_for_base_context_and_preserves_tool_ids(self):
+        question = app.HumanMessage(content="q" * app.MODEL_INPUT_TARGET_BYTES)
+        results = [app.ToolMessage(content="result " * 1200, tool_call_id=str(i), name="workspace_file")
+                   for i in range(3)]
+        messages = [question, *results]
+        prepared = app.budget_tool_results(messages)
+        self.assertIs(prepared[0], question)
+        self.assertEqual([item.tool_call_id for item in prepared[1:]], ["0", "1", "2"])
+        self.assertLessEqual(sum(len(item.content.encode()) for item in prepared[1:]), 256 * len(results))
+        self.assertTrue(all("shortened" in item.content for item in prepared[1:]))
+        self.assertTrue(all(item.content == "result " * 1200 for item in results))
 
 
 if __name__ == "__main__":

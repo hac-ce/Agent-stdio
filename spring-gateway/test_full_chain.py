@@ -3,6 +3,7 @@
 import json
 import os
 import contextlib
+import logging
 import secrets
 import shutil
 import socket
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import httpx
 
-from test_langgraph_integration import ROOT, Upstream, wait_port
+from test_langgraph_integration import ROOT, Upstream, is_compaction, wait_port
 
 
 def free_port():
@@ -31,10 +32,138 @@ def start(command, env, cwd, log_path):
                                 stdout=output, stderr=subprocess.STDOUT)
 
 
+def check_compaction(client, headers):
+    bot = client.post("/api/bot-data/bots", headers=headers, json={
+        "name": "Compaction test", "defaultModel": "smoke-model", "modelSource": "account_pool", "mode": "chat"})
+    assert bot.status_code == 201, bot.text
+    path = f"/api/bot-data/bots/{bot.json()['id']}/conversations"
+    conversation = client.post(path, headers=headers, json={"title": "Compaction test"})
+    assert conversation.status_code == 201, conversation.text
+    base = f"{path}/{conversation.json()['id']}"
+
+    def chat(question):
+        start = len(Upstream.calls)
+        receipt = client.post(base + "/chat", headers=headers,
+                              json={"text": question, "requestId": secrets.token_hex(16)})
+        assert receipt.status_code == 201, receipt.text
+        for _ in range(200):
+            turn = client.get(base + "/turns/" + receipt.json()["id"]).json()
+            if turn["status"] in ("done", "error"):
+                break
+            time.sleep(0.1)
+        assert turn["status"] == "done", turn
+        calls = [request for _, request in Upstream.calls[start:] if request["model"] == "success-native"]
+        assert calls[-1]["messages"][-1]["content"] == question
+        compactions = [request for request in calls if is_compaction(request)]
+        assert all(not request.get("stream") and not request.get("tools") for request in compactions)
+        inputs = [json.loads(request["messages"][-1]["content"]) for request in compactions]
+        return inputs, calls[-1]["messages"]
+
+    padding = " abcdefghij" * 1550
+    first = "Use the Atlas model." + padding
+    second = "Verify the Boreal route." + padding
+    assert not chat(first)[0]
+    assert client.get(base + "/summary").status_code == 204
+
+    inputs, messages = chat(second)
+    assert len(inputs) == 1 and inputs[0]["previous_summary"] == ""
+    assert inputs[0]["older_messages"][0]["content"].startswith("Use the Atlas model.")
+    assert all("Boreal" not in item["content"] for item in inputs[0]["older_messages"])
+    summary = client.get(base + "/summary").json()
+    assert summary["coveredMessageId"] > 0 and "Atlas" in summary["content"]
+    assert any(summary["content"] in message["content"] for message in messages)
+
+    inputs, messages = chat("Short follow-up after compaction.")
+    assert not inputs and all(message["content"] != first for message in messages)
+    assert any(summary["content"] in message["content"] for message in messages)
+
+    inputs, messages = chat("compact-failure marker." + padding)
+    assert len(inputs) == 1 and inputs[0]["previous_summary"] == summary["content"]
+    assert any(item["content"].startswith("Verify the Boreal route.") for item in inputs[0]["older_messages"])
+    assert all("Use the Atlas model." not in item["content"] for item in inputs[0]["older_messages"])
+    newer = client.get(base + "/summary").json()
+    assert newer["coveredMessageId"] > summary["coveredMessageId"] and "Boreal" in newer["content"]
+    assert any(newer["content"] in message["content"] for message in messages)
+
+    inputs, messages = chat("Continue the work." + padding)
+    assert len(inputs) == 1
+    assert any("compact-failure marker" in message["content"] for message in messages)
+    assert any(newer["content"] in message["content"] for message in messages)
+    assert client.get(base + "/summary").json() == newer
+    assert any(message["content"] == first for message in client.get(base + "/messages").json())
+    print("PASS: context compaction, incremental checkpoint, recent history, and fallback")
+
+
+def check_tool_approval(client, headers, root, user_id, restart_agent):
+    bot = client.post("/api/bot-data/bots", headers=headers, json={
+        "name": "Approval test", "defaultModel": "smoke-model", "modelSource": "account_pool",
+        "mode": "agent", "tools": ["workspace_file"]})
+    assert bot.status_code == 201, bot.text
+    bot_id = bot.json()["id"]
+    path = f"/api/bot-data/bots/{bot_id}/conversations"
+    file = root / user_id / bot_id / "approval.txt"
+
+    def until(base, expected):
+        for _ in range(150):
+            state = client.get(base).json()
+            if state["status"] == expected or state["status"] == "error":
+                break
+            time.sleep(0.1)
+        assert state["status"] == expected, state
+
+    for approved, crash in ((False, False), (True, False), (True, True)):
+        file.unlink(missing_ok=True)
+        conversation = client.post(path, headers=headers, json={"title": "Approval test"})
+        assert conversation.status_code == 201, conversation.text
+        base = f"{path}/{conversation.json()['id']}"
+        receipt = client.post(base + "/chat", headers=headers, json={
+            "text": "Write workspace file approval.txt please." + (" interrupt test" if crash else ""),
+            "requestId": secrets.token_hex(16)})
+        assert receipt.status_code == 201, receipt.text
+        turn = base + "/turns/" + receipt.json()["id"]
+        until(turn, "awaiting_approval")
+        assert not file.exists()
+        pending = client.get(turn + "/approval").json()
+        assert pending["actions"] == [{"action": "write", "path": "approval.txt"}], pending
+        if approved and not crash:
+            start = len(Upstream.calls)
+            restart_agent()
+        wrong = client.post(turn + "/continue", headers=headers, json={"approvalId": "wrong", "approved": True})
+        assert wrong.status_code == 409, wrong.text
+        decision = {"approvalId": pending["id"], "approved": approved}
+        for _ in range(2):
+            response = client.post(turn + "/continue", headers=headers, json=decision)
+            assert response.status_code == 200, response.text
+        if crash:
+            assert Upstream.recovery_waiting.wait(10), "The Agent did not reach the post-write model call"
+            assert file.read_text(encoding="utf-8") == "approved content"
+            try:
+                restart_agent()
+                until(turn, "interrupted")
+            finally:
+                Upstream.recovery_release.set()
+            # A manual edit distinguishes resuming from replaying the completed write.
+            file.write_text("edited after interruption", encoding="utf-8")
+            response = client.post(turn + "/continue", headers=headers, json={})
+            assert response.status_code == 200, response.text
+        until(turn, "done")
+        assert file.exists() == approved
+        if approved:
+            assert file.read_text(encoding="utf-8") == ("edited after interruption" if crash else "approved content")
+        if approved and not crash:
+            successful_calls = [request for _, request in Upstream.calls[start:] if request["model"] == "success-native"]
+            assert len(successful_calls) == 1
+            assert any(message["role"] == "tool" for message in successful_calls[0]["messages"])
+        calls = client.get(turn + "/tools").json()
+        assert len(calls) == 1 and calls[0]["ok"] == approved, calls
+    print("PASS: workspace approval, Python restart, and interrupted model call without replaying file writes")
+
+
 def main():
     local_embedding = os.environ.get("RAG_TEST_LOCAL_EMBEDDING") == "1"
     rerank_mode = os.environ.get("RAG_RERANK_MODE", "bm25")
     assert rerank_mode in ("bm25", "cross_encoder")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     docker = shutil.which("docker")
     if not docker or subprocess.run([docker, "info"], stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL).returncode != 0:
@@ -69,8 +198,8 @@ def main():
             gateway_config = temp / "gateway.json"
             gateway_config.write_text(json.dumps({
                 "keys": [{"id": "alice", "ownerUserId": "smoke-owner", "secretEnv": "SMOKE_GATEWAY_KEY",
-                          "enabled": True, "models": ["smoke-model", "review-model"], "requestsPerMinute": 20,
-                          "maxRequestsTotal": 40}],
+                          "enabled": True, "models": ["smoke-model", "review-model"], "requestsPerMinute": 40,
+                          "maxRequestsTotal": 60}],
                 "providers": [
                     {"id": "first", "baseUrl": f"http://127.0.0.1:{providers[0].server_port}/v1",
                      "apiKeyEnv": "SMOKE_PROVIDER_1_KEY", "enabled": True},
@@ -100,12 +229,13 @@ def main():
                            BOT_ADMIN_USERNAME="alice", BOT_ADMIN_PASSWORD="test-password-long",
                            RAG_PG_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{pg_port}/bot_rag",
                            RAG_PG_USER="bot_rag", RAG_PG_PASSWORD=pg_password,
-                           RAG_VECTOR_DIMENSIONS="384" if local_embedding else "2",
+                           RAG_VECTOR_DIMENSIONS="768" if local_embedding else "2",
                            RAG_RERANK_MODE=rerank_mode,
                            SMOKE_GATEWAY_KEY="smoke-gateway-key")
             agent_env = os.environ.copy()
             agent_env["AGENT_SERVICE_TOKEN"] = "full-chain-agent-token"
             agent_env["BOT_WORKSPACE_ROOT"] = str(temp / "workspaces")
+            agent_env["AGENT_CHECKPOINT_ROOT"] = str(temp / "checkpoints")
             if os.environ.get("RAG_RERANK_CACHE_DIR"):
                 agent_env["RAG_RERANK_CACHE_DIR"] = os.environ["RAG_RERANK_CACHE_DIR"]
             if local_embedding:
@@ -126,6 +256,24 @@ def main():
                 process = start(command, env, cwd, log_path)
                 processes.append(process)
                 wait_port(port, process)
+
+            def restart_agent():
+                processes[1].kill()
+                processes[1].wait(timeout=10)
+                process = start([python, "-m", "uvicorn", "app:app", "--host", "127.0.0.1",
+                                 "--port", str(agent_port)], agent_env, ROOT / "langgraph-agent", temp / "agent.log")
+                processes[1] = process
+                with httpx.Client(trust_env=False, timeout=1) as probe:
+                    for _ in range(100):
+                        if process.poll() is not None:
+                            raise AssertionError("Restarted Agent exited before becoming healthy")
+                        try:
+                            if probe.get(f"http://127.0.0.1:{agent_port}/healthz").status_code == 200:
+                                return
+                        except httpx.TransportError:
+                            pass
+                        time.sleep(0.1)
+                raise AssertionError("Restarted Agent health endpoint did not respond")
             rerank_probe = httpx.post(f"http://127.0.0.1:{agent_port}/internal/rag/rerank",
                 headers={"Authorization": "Bearer full-chain-agent-token"},
                 json={"question": "What is the project mascot?",
@@ -149,6 +297,8 @@ def main():
                 directory = client.get("/api/bot-data/model-sources")
                 assert directory.status_code == 200 and directory.json()[0]["models"] == ["smoke-model", "review-model"]
                 assert "smoke-gateway-key" not in directory.text
+                check_compaction(client, headers)
+                check_tool_approval(client, headers, temp / "workspaces", user_id, restart_agent)
                 bot = client.post("/api/bot-data/bots", headers=headers, json={
                     "name": "Smoke Agent", "defaultModel": "smoke-model", "modelSource": "account_pool",
                     "mode": "agent", "tools": ["calculate", "current_time", "convert_units",

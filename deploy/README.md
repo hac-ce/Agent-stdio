@@ -23,17 +23,24 @@ docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml ps
 
 默认访问 `http://127.0.0.1:8088/`。首次启动的来源目录和网关路由是空的，登录可用但尚不能创建可调用模型的 Bot。登录后通过 `GET /api/me` 获取用户 ID，把它写入 `deploy/config/model-sources.json` 的顶层键和 `deploy/config/gateway.json` 的 `ownerUserId`。配置结构参照 `spring-bot/model-sources.example.json` 与 `spring-gateway/gateway.example.json`。容器部署时来源目录的 `baseUrl` 改为 `http://spring-gateway:18200/v1`。供应商使用真实 HTTPS URL 和模型名，启用的供应商 API key 放在 `deploy/deploy.env`。两份 JSON 的模型名必须一致；服务按请求重新读取文件，修改后无需重建镜像。
 
-## 可选的 RAG Cross-Encoder 重排
+## 外部工具（MCP）
 
-默认 `RAG_RERANK_MODE=bm25`。要启用 Cross-Encoder，先在 `model_cache` 数据卷预下载模型（约数百 MB），确认成功后把 `deploy/deploy.env` 中的 `RAG_RERANK_MODE` 改为 `cross_encoder` 并重新创建 Spring Bot。聊天请求只使用本地缓存；模型未就绪时会回退 BM25。
+管理员在 `deploy/mcp/mcp-servers.json` 登记 MCP 服务（格式见 `mcp-servers.example.json`），并在 `deploy/deploy.env` 设置 `MCP_SERVERS_FILE=/config/mcp/mcp-servers.json`；HTTP 服务的主机名必须写进 `MCP_ALLOWED_HOSTS`（逗号分隔，只允许内部服务名）。每个服务用 `tools` 列出允许暴露的工具，服务端多出来的工具会被忽略；`sensitive` 中的工具有副作用，每次调用前都会在页面上请用户确认。用户只能在 Bot 设置里从登记过的工具中勾选，不能自己填写命令或地址。内置的 `builtin/date_difference` 始终可用。
+
+## RAG 模型与混合检索
+
+检索默认使用 `jinaai/jina-embeddings-v2-base-zh`（中英双语，768 维，约 640 MB）做向量召回，jieba 分词词面索引和精确编号作为另外两路候选，再用本地 Cross-Encoder `BAAI/bge-reranker-v2-m3-int8` 重排（`RAG_RERANK_MODE=cross_encoder`），重排分数低于 `RAG_MIN_RERANK_SCORE`（默认 -3）的片段不送给模型。聊天请求只读本地模型缓存，重排模型缺失时回退到 BM25。首次部署前在 `model_cache` 数据卷预下载两个模型：
 
 ```powershell
-docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml run --rm --no-deps langgraph-agent python -c "from fastembed.rerank.cross_encoder import TextCrossEncoder; TextCrossEncoder('BAAI/bge-reranker-v2-m3-int8', cache_dir='/models/.cache/fastembed', threads=4)"
-# 编辑 deploy/deploy.env，将 RAG_RERANK_MODE 设为 cross_encoder
-docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml up -d --force-recreate spring-bot
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml run --rm --no-deps langgraph-agent python -c "from fastembed import TextEmbedding; from fastembed.rerank.cross_encoder import TextCrossEncoder; TextEmbedding('jinaai/jina-embeddings-v2-base-zh', cache_dir='/models/.cache/fastembed'); TextCrossEncoder('BAAI/bge-reranker-v2-m3-int8', cache_dir='/models/.cache/fastembed')"
+docker compose --env-file .\deploy\deploy.env -f .\compose.deploy.yaml up -d --force-recreate langgraph-agent spring-bot
 ```
 
-固定 24 题离线评测中，前五证据从默认规则模拟的 19 题增至 22 题；生产 SQL 词面候选与评测中的 BM25 候选不同，且该数字不代表答案正确率。实验细节见 `docs/RAG_EVALUATION.md`。
+从旧版本（384 维 MiniLM）升级时，Spring Bot 启动后会在后台用已保存的片段正文重新生成向量和词面索引，每份文档单独一个事务；重建完成前旧文档暂时检索不到，日志会打印 `RAG re-index finished`。如需回到旧模型，设置 `RAG_LOCAL_EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` 与 `RAG_VECTOR_DIMENSIONS=384`。评测结果见 `docs/RAG_EVALUATION.md`。
+
+## 上下文 token 预算
+
+历史裁剪按目标模型的真实分词器计数：模型名含 `deepseek` 用 DeepSeek-V3 的 `tokenizer.json`，其他模型用 tiktoken `o200k_base`，二者在镜像构建时下载到 `/opt/tokenizers`、`/opt/tiktoken`（可用构建参数 `HF_ENDPOINT` 指向镜像站）；缺失时自动回退到“UTF-8 字节数 / 3”的保守估算。总预算由 `AGENT_CONTEXT_TOKENS`（默认 12000）控制，可用 `AGENT_TOKENIZER=deepseek|o200k|estimate` 强制指定。对比数据见 `docs/CONTEXT_BUDGET.md`。
 
 ## Windows 桌面客户端
 
@@ -69,4 +76,4 @@ python .\spring-bot\load_test.py
 Remove-Item Env:LOAD_TEST_USERNAME,Env:LOAD_TEST_PASSWORD
 ```
 
-`bot_data` 保存账号库、加密会话库和首次生成的 32 字节主密钥；`gateway_data` 保存额度库；`rag_pg_data` 保存文档及向量；`model_cache` 保存本地 Embedding 模型。备份时必须同时保存 `bot_data` 和 `rag_pg_data`；丢失主密钥无法解密 Bot 数据。不要对已有数据卷执行 `down -v`。首次文档导入会下载约 220 MB 的本地 Embedding 模型。当前网关仅提供聊天补全路由；真实 DeepSeek 的纯聊天与 `calculate` 工具调用已验证，单位换算和日期工具有本地测试，网页搜索需要配置 Tavily Key 后再验收，其他供应商也需要各自验收。Docker 镜像构建阶段使用 `deploy/maven-settings.xml` 指向阿里云 Maven 镜像，以避开此环境中 Maven Central 对容器请求返回的 403。
+`bot_data` 保存账号库、加密会话库和首次生成的 32 字节主密钥；`gateway_data` 保存额度库；`rag_pg_data` 保存文档及向量；`model_cache` 保存本地 Embedding 模型。备份时必须同时保存 `bot_data` 和 `rag_pg_data`；丢失主密钥无法解密 Bot 数据。不要对已有数据卷执行 `down -v`。未预下载时，首次文档导入会下载约 640 MB 的本地 Embedding 模型。当前网关仅提供聊天补全路由；真实 DeepSeek 的纯聊天与 `calculate` 工具调用已验证，单位换算和日期工具有本地测试，网页搜索需要配置 Tavily Key 后再验收，其他供应商也需要各自验收。Docker 镜像构建阶段使用 `deploy/maven-settings.xml` 指向阿里云 Maven 镜像，以避开此环境中 Maven Central 对容器请求返回的 403。

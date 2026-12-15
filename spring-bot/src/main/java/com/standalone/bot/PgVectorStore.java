@@ -49,11 +49,15 @@ public class PgVectorStore {
             sql.execute("CREATE EXTENSION IF NOT EXISTS vector");
             sql.execute("CREATE TABLE IF NOT EXISTS rag_documents (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, bot_id TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, embedding_model TEXT NOT NULL, dimensions INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at BIGINT NOT NULL, UNIQUE(user_id,bot_id,sha256,embedding_model))");
             sql.execute("CREATE INDEX IF NOT EXISTS rag_documents_owner ON rag_documents(user_id,bot_id,created_at DESC)");
-            sql.execute("CREATE TABLE IF NOT EXISTS rag_chunks (document_id TEXT NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, content TEXT NOT NULL, embedding vector(" + dimensions + ") NOT NULL, PRIMARY KEY(document_id,ordinal))");
+            // The embedding column has no fixed dimension so documents indexed by an older model stay readable
+            // while KnowledgeService re-indexes them. Every query still filters by embedding_model and dimensions.
+            sql.execute("CREATE TABLE IF NOT EXISTS rag_chunks (document_id TEXT NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE, ordinal INTEGER NOT NULL, content TEXT NOT NULL, embedding vector NOT NULL, lexical tsvector NOT NULL DEFAULT ''::tsvector, PRIMARY KEY(document_id,ordinal))");
             try(var type=sql.executeQuery("SELECT format_type(atttypid,atttypmod) FROM pg_attribute WHERE attrelid='rag_chunks'::regclass AND attname='embedding'")) {
-                if(!type.next() || !type.getString(1).equals("vector(" + dimensions + ")"))
-                    throw new IllegalStateException("RAG_VECTOR_DIMENSIONS differs from the existing pgvector table");
+                if(!type.next()) throw new IllegalStateException("rag_chunks.embedding is missing");
+                if(!type.getString(1).equals("vector")) sql.execute("ALTER TABLE rag_chunks ALTER COLUMN embedding TYPE vector");
             }
+            sql.execute("ALTER TABLE rag_chunks ADD COLUMN IF NOT EXISTS lexical tsvector NOT NULL DEFAULT ''::tsvector");
+            sql.execute("CREATE INDEX IF NOT EXISTS rag_chunks_lexical ON rag_chunks USING gin(lexical)");
             // Exact cosine search applies the user/Bot filter before ranking. An ANN index can be added after partitioning by tenant.
         } catch (SQLException e) { throw new IllegalStateException("RAG PostgreSQL initialization failed", e); }
     }

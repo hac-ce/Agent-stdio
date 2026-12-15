@@ -27,7 +27,7 @@ def rerank(question: str, passages: list[str]) -> list[int]:
     query = tokens(question[:2000])
     if not query:
         return list(range(len(passages)))
-    corpus = [tokens(passage[:1500]) or ["_"] for passage in passages[:30]]
+    corpus = [tokens(passage[:1500]) or ["_"] for passage in passages[:40]]
     scores = BM25Okapi(corpus).get_scores(query)
     return sorted(range(len(corpus)), key=lambda index: (-scores[index], index))
 
@@ -42,13 +42,22 @@ def local_cross_encoder():
                             threads=4, local_files_only=True)
 
 
-def rerank_with_mode(question: str, passages: list[str], mode: str = "bm25") -> tuple[list[int], str]:
+def rerank_with_mode(question: str, passages: list[str], mode: str = "bm25") -> tuple[list[int], str, list[float]]:
+    """Return candidate order, the method that produced it, and per-passage scores (input order).
+
+    Cross-encoder scores are relevance logits; Spring drops passages below a calibrated threshold.
+    BM25 scores are only comparable within one request and are never thresholded.
+    """
     if mode == "cross_encoder":
         try:
-            scores = list(local_cross_encoder().rerank(question[:2000],
-                          [passage[:1500] for passage in passages[:30]], batch_size=8))
+            scores = [float(score) for score in local_cross_encoder().rerank(
+                question[:2000], [passage[:1500] for passage in passages[:40]], batch_size=8)]
             if len(scores) == len(passages):
-                return sorted(range(len(scores)), key=lambda i: (-float(scores[i]), i)), "cross_encoder"
+                return sorted(range(len(scores)), key=lambda i: (-scores[i], i)), "cross_encoder", scores
         except Exception as exc:
             logger.warning("Cross-encoder unavailable, using BM25: %s", type(exc).__name__)
-    return rerank(question, passages), "bm25"
+    order = rerank(question, passages)
+    scores = [0.0] * len(passages)
+    for position, index in enumerate(order):
+        scores[index] = float(len(order) - position)
+    return order, "bm25", scores

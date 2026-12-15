@@ -24,3 +24,4 @@ tmp/
 deploy/deploy.env
 deploy/config/model-sources.json
 deploy/config/gateway.json
+.agent-checkpoints/

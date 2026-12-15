@@ -7,7 +7,7 @@ import {
   FileText, LogOut, Menu, MessageSquare, Brain, Trash2,
   Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, X, Zap,
 } from '@lucide/vue'
-import { api, apiUrl, login, type Bot, type Conversation, type KnowledgeDocument, type Message,
+import { api, apiUrl, login, type McpTool, type Bot, type Conversation, type KnowledgeDocument, type Message,
   type Memory, type ModelBalance, type ModelSource, type Source, type ToolCall, type User } from './api'
 
 const toolLabels: Record<string, string> = {
@@ -31,6 +31,7 @@ const memories = ref<Memory[]>([])
 const memoryDraft = ref('')
 const sources = ref<Source[]>([])
 const toolCalls = ref<ToolCall[]>([])
+const pendingTurn = ref<{ id: string; approval?: Awaited<ReturnType<typeof api.turnApproval>> }>()
 const modelSources = ref<ModelSource[]>([])
 const modelBalance = ref<ModelBalance | null>(null)
 const botSearch = ref('')
@@ -48,8 +49,9 @@ const messagesElement = ref<HTMLElement | null>(null)
 const composerFileInput = ref<HTMLInputElement | null>(null)
 const draft = reactive({
   name: '', systemPrompt: '', defaultModel: '', modelSource: '', mode: 'chat' as 'chat' | 'agent',
-  reviewBotId: '',
+  reviewBotId: '', mcpTools: [] as string[],
 })
+const mcpCatalog = ref<McpTool[]>([])
 let events: EventSource | null = null
 let monitoredTurn = ''
 let monitorPromise: Promise<void> | null = null
@@ -132,7 +134,10 @@ function startNewConversation() {
 function setError(value: unknown) { error.value = value instanceof Error ? value.message : String(value) }
 function scrollToBottom() { void nextTick(() => messagesElement.value?.scrollTo({ top: messagesElement.value.scrollHeight, behavior: 'smooth' })) }
 function renderMarkdown(content: string) { return DOMPurify.sanitize(marked.parse(content) as string) }
-function toolLabel(name: string) { return toolLabels[name] || name }
+function toolLabel(name: string) {
+  const mcp = name.match(/^mcp_([a-z0-9_-]+?)__(.+)$/)
+  return toolLabels[name] || (mcp ? `MCP · ${mcp[1]}/${mcp[2]}` : name)
+}
 
 async function reloadBots() {
   bots.value = await api.bots()
@@ -144,10 +149,11 @@ function syncDraft(bot: Bot | null) {
   Object.assign(draft, bot ? {
     name: bot.name, systemPrompt: bot.systemPrompt, defaultModel: bot.defaultModel,
     modelSource: bot.modelSource, mode: bot.mode, reviewBotId: bot.reviewBotId || '',
+    mcpTools: bot.tools.filter(tool => tool.startsWith('mcp:')),
   } : {
     name: '', systemPrompt: '请准确回答；使用知识库时标注来源。',
     defaultModel: modelSources.value[0]?.models[0] || '', modelSource: modelSources.value[0]?.id || 'account_pool',
-    mode: 'chat', reviewBotId: '',
+    mode: 'chat', reviewBotId: '', mcpTools: [],
   })
 }
 
@@ -157,6 +163,7 @@ async function loadSession() {
   let selection: { botId: string; conversationId: string } | null = null
   try { selection = saved ? JSON.parse(saved) : null } catch { /* ignore invalid local selection */ }
   modelSources.value = await api.sources()
+  mcpCatalog.value = await api.mcpTools().catch(() => [])
   await reloadBots()
   if (selection && bots.value.some(bot => bot.id === selection.botId)) {
     selectedBot.value = selection.botId
@@ -199,7 +206,7 @@ async function createBot() {
   if (!draft.name.trim() || !draft.defaultModel) return
   busy.value = true; error.value = ''
   try {
-    const bot = await api.createBot({ ...draft, name: draft.name.trim(), systemPrompt: draft.systemPrompt })
+    const bot = await api.createBot({ ...draft, name: draft.name.trim(), systemPrompt: draft.systemPrompt, tools: draft.mode === 'agent' ? draft.mcpTools : [] })
     createOpen.value = false
     await reloadBots()
     selectedBot.value = bot.id
@@ -228,7 +235,7 @@ async function saveBot() {
   if (!selectedBot.value || !draft.name.trim() || !draft.defaultModel) return
   busy.value = true; error.value = ''
   try {
-    const updated = await api.updateBot(selectedBot.value, { ...draft, name: draft.name.trim() })
+    const updated = await api.updateBot(selectedBot.value, { ...draft, name: draft.name.trim(), tools: draft.mode === 'agent' ? draft.mcpTools : [] })
     bots.value = bots.value.map(bot => bot.id === updated.id ? updated : bot)
     syncDraft(updated)
     await loadModelBalance(updated)
@@ -343,7 +350,7 @@ async function showChunk(source: Source) {
 
 async function send() {
   const text = question.value.trim()
-  if (!text || !selectedBot.value || busy.value) return
+  if (!text || !selectedBot.value || busy.value || pendingTurn.value) return
   const botId = selectedBot.value
   busy.value = true; error.value = ''; progress.value = '正在等待模型…'; sources.value = []; toolCalls.value = []
   question.value = ''
@@ -367,6 +374,27 @@ async function send() {
   finally { if (!monitoredTurn) busy.value = false }
 }
 
+async function showPendingTurn(botId: string, conversationId: string, turnId: string, status: string) {
+  const approval = status === 'awaiting_approval' ? await api.turnApproval(botId, conversationId, turnId) : undefined
+  if (selectedBot.value === botId && selectedConversation.value === conversationId)
+    pendingTurn.value = { id: turnId, approval }
+}
+
+async function continuePending(decision: { approvalId?: string; approved?: boolean; abandon?: boolean }) {
+  const active = pendingTurn.value
+  const bot = selectedBot.value
+  const conversation = selectedConversation.value
+  if (!active || busy.value) return
+  busy.value = true
+  try {
+    await api.continueTurn(bot, conversation, active.id, decision)
+    if (selectedBot.value !== bot || selectedConversation.value !== conversation) return
+    pendingTurn.value = undefined
+    if (!decision.abandon) await monitorTurn(bot, conversation, active.id)
+  } catch (cause) { setError(cause) }
+  finally { if (!monitoredTurn) busy.value = false }
+}
+
 function monitorTurn(botId: string, conversationId: string, turnId: string): Promise<void> {
   const key = `${botId}:${conversationId}:${turnId}`
   if (monitoredTurn === key && monitorPromise) return monitorPromise
@@ -378,6 +406,10 @@ function monitorTurn(botId: string, conversationId: string, turnId: string): Pro
       for (let attempt = 0; attempt < 300; attempt++) {
         if (selectedBot.value !== botId || selectedConversation.value !== conversationId) return
         const state = await api.turn(botId, conversationId, turnId)
+        if (state.status === 'awaiting_approval' || state.status === 'interrupted') {
+          await showPendingTurn(botId, conversationId, turnId, state.status)
+          return
+        }
         if (state.status === 'done' || state.status === 'error') {
           await reloadMessages(botId, conversationId)
           const [turnSources, calls] = await Promise.all([
@@ -430,7 +462,7 @@ watch(() => draft.modelSource, source => {
 })
 
 watch(selectedConversation, async conversationId => {
-  events?.close(); events = null; messages.value = []; progress.value = ''; sources.value = []; toolCalls.value = []
+  events?.close(); events = null; messages.value = []; progress.value = ''; sources.value = []; toolCalls.value = []; pendingTurn.value = undefined
   const botId = selectedBot.value
   if (!botId || !conversationId) return
   try { await reloadMessages(botId, conversationId) } catch (cause) { setError(cause) }
@@ -443,6 +475,8 @@ watch(selectedConversation, async conversationId => {
     const latest = await api.latestTurn(botId, conversationId)
     if (selectedBot.value !== botId || selectedConversation.value !== conversationId || !latest) return
     if (latest.status === 'queued' || latest.status === 'running') void monitorTurn(botId, conversationId, latest.id)
+    else if (latest.status === 'awaiting_approval' || latest.status === 'interrupted')
+      await showPendingTurn(botId, conversationId, latest.id, latest.status)
     else if (latest.status === 'done') {
       const [turnSources, calls] = await Promise.all([
         api.turnSources(botId, conversationId, latest.id),
@@ -572,6 +606,22 @@ onBeforeUnmount(() => events?.close())
               <div v-if="message.role === 'user'" class="user-avatar">{{ user.username.slice(0, 1).toUpperCase() }}</div>
             </article>
             <div v-if="progress" class="thinking-row"><span class="thinking-dots"><i></i><i></i><i></i></span><span>{{ progress }}</span></div>
+            <section v-if="pendingTurn" class="activity-log">
+              <template v-if="pendingTurn.approval">
+                <div class="activity-heading"><strong>确认操作</strong></div>
+                <div v-for="(operation, index) in pendingTurn.approval.actions" :key="index" class="activity-item">
+                  <span>{{ operation.action === 'mkdir' ? '创建目录' : operation.action === 'mcp' ? '调用外部工具' : '写入文件' }}</span><code>{{ operation.path }}</code>
+                  <small v-if="operation.arguments" class="approval-arguments">{{ operation.arguments }}</small>
+                </div>
+                <button type="button" class="primary-button" :disabled="busy" @click="continuePending({ approvalId: pendingTurn.approval.id, approved: true })">允许</button>
+                <button type="button" class="composer-text-button" :disabled="busy" @click="continuePending({ approvalId: pendingTurn.approval.id, approved: false })">拒绝</button>
+              </template>
+              <template v-else>
+                <div class="activity-heading"><strong>执行中断</strong></div>
+                <button type="button" class="primary-button" :disabled="busy" @click="continuePending({})">继续执行</button>
+                <button type="button" class="composer-text-button" :disabled="busy" @click="continuePending({ abandon: true })">结束回合</button>
+              </template>
+            </section>
             <section v-if="toolCalls.length" class="activity-log">
               <div class="activity-heading"><Activity :size="14" /><strong>执行记录</strong></div>
               <div v-for="call in toolCalls" :key="call.id" class="activity-item"><span class="activity-check" :class="{ failed: !call.ok }"><Check v-if="call.ok" :size="12" /><X v-else :size="12" /></span><span>{{ toolLabel(call.name) }}</span><small>{{ call.ok ? '已完成' : '失败' }}</small></div>
@@ -585,7 +635,7 @@ onBeforeUnmount(() => events?.close())
         <div class="composer-wrap">
           <div class="composer-meta"><label class="composer-select"><Sparkles :size="15" /><select :value="currentBot.mode" :disabled="busy" aria-label="切换运行模式" title="切换运行模式" @change="changeMode"><option value="agent">Agent</option><option value="chat">聊天</option></select></label></div>
           <form class="composer" @submit.prevent="send">
-            <textarea v-model="question" :disabled="busy" rows="1" placeholder="输入消息…" @keydown="onComposerKeydown"></textarea>
+            <textarea v-model="question" :disabled="busy || !!pendingTurn" rows="1" placeholder="输入消息…" @keydown="onComposerKeydown"></textarea>
             <div class="composer-toolbar"><div class="composer-context"><input ref="composerFileInput" class="composer-file-input" type="file" accept=".txt,.md,.csv,.json,.pdf,.docx" :disabled="busy" @change="upload"><button type="button" class="composer-tool-button" title="导入文档" aria-label="导入文档" :disabled="busy" @click="openFilePicker"><Plus :size="16" /></button><button type="button" class="composer-text-button" @click="openKnowledge"><BookOpen :size="13" /> 文档{{ documents.length ? ` · ${documents.length}` : '' }}</button></div><div class="composer-end"><label class="composer-model-select"><select :value="selectedModelValue" :disabled="busy" aria-label="切换模型" title="切换模型" @change="changeModel"><optgroup v-for="source in modelSources" :key="source.id" :label="source.id"><option v-for="model in source.models" :key="model" :value="JSON.stringify([source.id, model])">{{ model }}</option></optgroup></select></label><button class="send-button" :disabled="busy || !question.trim()" aria-label="发送消息" title="发送消息"><ArrowDown :size="18" /></button></div></div>
           </form>
         </div>
@@ -628,6 +678,14 @@ onBeforeUnmount(() => events?.close())
           </select></label>
           <div class="field-label">运行模式</div>
           <div class="mode-switch"><button type="button" :class="{ active: draft.mode === 'chat' }" @click="draft.mode = 'chat'"><MessageSquare :size="15" /> 纯聊天</button><button type="button" :class="{ active: draft.mode === 'agent' }" @click="draft.mode = 'agent'"><Zap :size="15" /> Agent</button></div>
+          <fieldset v-if="draft.mode === 'agent' && mcpCatalog.length" class="mcp-tools">
+            <legend class="field-label">外部工具（MCP）</legend>
+            <label v-for="tool in mcpCatalog" :key="tool.id" class="mcp-tool" :title="tool.description">
+              <input v-model="draft.mcpTools" type="checkbox" :value="tool.id">
+              <span><code>{{ tool.id.slice(4) }}</code><small>{{ tool.description }}</small></span>
+              <em v-if="tool.sensitive">需确认</em>
+            </label>
+          </fieldset>
           <label>系统提示词<textarea v-model="draft.systemPrompt" rows="5" maxlength="32000"></textarea></label>
           <button class="primary-button save-button" :disabled="busy || !draft.name.trim() || !draft.defaultModel"><Check :size="16" /> 保存设置</button>
         </form>

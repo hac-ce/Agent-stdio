@@ -35,6 +35,9 @@ public class BotDataController {
         this.memories = memories;
     }
 
+    @GetMapping("/mcp-tools")
+    public com.fasterxml.jackson.databind.JsonNode mcpTools() { return knowledge.mcpTools(); }
+
     @GetMapping("/bots")
     public List<BotDataService.Bot> bots(Authentication auth) { return data.bots(auth); }
 
@@ -166,6 +169,28 @@ public class BotDataController {
             @PathVariable String conversationId, @PathVariable String turnId) {
         return data.toolCalls(auth, botId, conversationId, turnId);
     }
+
+    @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/approval")
+    public ResponseEntity<com.fasterxml.jackson.databind.JsonNode> approval(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @PathVariable String turnId) {
+        var value = data.approval(auth, botId, conversationId, turnId);
+        return value == null ? ResponseEntity.noContent().build() : ResponseEntity.ok(value);
+    }
+
+    @PostMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/continue")
+    public BotDataService.ChatTurn continueTurn(Authentication auth, @PathVariable String botId,
+            @PathVariable String conversationId, @PathVariable String turnId, @RequestBody TurnDecision decision) {
+        if (decision == null || (decision.approvalId() == null) != (decision.approved() == null)
+                || (decision.approvalId() != null && (decision.approvalId().length() > 128 || decision.abandon())))
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid turn decision");
+        String user = data.ownerId(auth, botId, conversationId);
+        if (data.continueTurn(user, botId, conversationId, turnId, decision.approvalId(), decision.approved(), decision.abandon())
+                && !decision.abandon())
+            executor.dispatch(user, botId, conversationId, turnId);
+        return data.turn(auth, botId, conversationId, turnId);
+    }
+
+    public record TurnDecision(String approvalId, Boolean approved, boolean abandon) {}
 
     @GetMapping("/bots/{botId}/conversations/{conversationId}/turns/{turnId}/sources")
     public List<KnowledgeService.Source> sources(Authentication auth, @PathVariable String botId,

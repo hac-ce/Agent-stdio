@@ -5,7 +5,9 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import java.util.HashSet;
 import java.util.function.Function;
 import org.springframework.beans.factory.annotation.Value;
@@ -47,6 +49,7 @@ public class GatewayConfig {
                 if (key.id() == null || key.id().isBlank() || key.ownerUserId() == null || key.ownerUserId().isBlank()
                         || key.secretEnv() == null || key.models() == null
                         || key.models().isEmpty() || key.requestsPerMinute() < 0 || key.maxRequestsTotal() < 0
+                        || key.tokensPerMinute() < 0
                         || !keyIds.add(key.id()) || !keySecrets.add(key.secretEnv()))
                     throw new IllegalArgumentException("Invalid gateway key");
             }
@@ -66,6 +69,15 @@ public class GatewayConfig {
                     if (candidate.provider() == null || !providerIds.contains(candidate.provider())
                             || candidate.upstreamModel() == null || candidate.upstreamModel().isBlank())
                         throw new IllegalArgumentException("Invalid route candidate");
+                }
+            }
+            if (value.prices() != null) {
+                for (var entry : value.prices().entrySet()) {
+                    Price price = entry.getValue();
+                    if (entry.getKey() == null || entry.getKey().isBlank() || price == null
+                            || price.promptPer1M() != null && price.promptPer1M().signum() < 0
+                            || price.completionPer1M() != null && price.completionPer1M().signum() < 0)
+                        throw new IllegalArgumentException("Invalid model price");
                 }
             }
             return value;
@@ -108,9 +120,15 @@ public class GatewayConfig {
         catch (Exception e) { throw new IllegalStateException(e); }
     }
 
-    public record Snapshot(List<Key> keys, List<Provider> providers, List<Route> routes) {}
+    /** {@code prices} is optional: gateway model name -> price per million tokens, used only for usage reports. */
+    public record Snapshot(List<Key> keys, List<Provider> providers, List<Route> routes, Map<String, Price> prices) {}
+    /**
+     * {@code tokensPerMinute} 0/absent disables token limiting. {@code admin} (default false) may read
+     * usage of every key and the provider circuit-breaker state.
+     */
     public record Key(String id, String ownerUserId, String secretEnv, boolean enabled, List<String> models,
-                      int requestsPerMinute, long maxRequestsTotal) {}
+                      int requestsPerMinute, long maxRequestsTotal, long tokensPerMinute, boolean admin) {}
+    public record Price(BigDecimal promptPer1M, BigDecimal completionPer1M, String currency) {}
     public record Provider(String id, String baseUrl, String apiKeyEnv, boolean enabled) {}
     public record Route(String keyId, String model, List<Candidate> candidates) {}
     public record Candidate(String provider, String upstreamModel) {}

@@ -3,6 +3,8 @@ export interface Bot { id: string; name: string; systemPrompt: string; defaultMo
 export interface Conversation { id: string; botId: string; title: string }
 export interface Message { id: number; role: string; content: string }
 export interface Turn { id: string; status: string; error: string }
+export interface ToolApproval { id: string; actions: Array<{ action: string; path: string; arguments?: string }> }
+export interface McpTool { id: string; description: string; sensitive: boolean }
 export interface Source { label: string; documentId: string; name: string; ordinal: number; score: number }
 export interface KnowledgeDocument { id: string; name: string; chunks: number; embeddingModel: string }
 export interface ModelSource { id: string; models: string[] }
@@ -43,6 +45,7 @@ export const api = {
   me: () => request<User>('/api/me'),
   sources: () => request<ModelSource[]>('/api/bot-data/model-sources'),
   bots: () => request<Bot[]>('/api/bot-data/bots'),
+  mcpTools: () => request<McpTool[]>('/api/bot-data/mcp-tools'),
   deleteBot: (bot: string) => request<void>(`/api/bot-data/bots/${encodeURIComponent(bot)}`, { method:'DELETE' }),
   createBot: (input: Partial<Bot>) => request<Bot>('/api/bot-data/bots', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input) }),
   updateBot: (bot: string, input: Partial<Bot>) => request<Bot>(`/api/bot-data/bots/${encodeURIComponent(bot)}`, { method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(input) }),
@@ -52,6 +55,8 @@ export const api = {
   messages: (bot: string, conv: string) => request<Message[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/messages`),
   chat: (bot: string, conv: string, text: string) => request<Turn>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/chat`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text,requestId:crypto.randomUUID()}) }),
   turn: (bot: string, conv: string, turn: string) => request<Turn>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}`),
+  turnApproval: (bot: string, conv: string, turn: string) => request<ToolApproval | undefined>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/approval`),
+  continueTurn: (bot: string, conv: string, turn: string, decision: { approvalId?: string; approved?: boolean; abandon?: boolean }) => request<Turn>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/continue`, { method: 'POST', body: JSON.stringify(decision) }),
   latestTurn: (bot: string, conv: string) => request<Turn | undefined>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/latest`),
   turnSources: (bot: string, conv: string, turn: string) => request<Source[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/sources`),
   toolCalls: (bot: string, conv: string, turn: string) => request<ToolCall[]>(`/api/bot-data/bots/${encodeURIComponent(bot)}/conversations/${encodeURIComponent(conv)}/turns/${encodeURIComponent(turn)}/tools`),

@@ -1,6 +1,6 @@
 fastapi>=0.115,<1
 uvicorn>=0.34,<1
-langgraph>=0.6,<2
+langgraph>=1.2,<2
 langchain-openai>=0.3,<2
 langchain-tavily>=0.2.18,<0.3
 httpx>=0.28,<1
@@ -11,3 +11,9 @@ langchain-text-splitters>=1.2,<2
 markdown-it-py>=4,<5
 rank-bm25>=0.2.2,<1
 tzdata>=2025.2,<2027
+jieba>=0.42.1,<0.43
+langgraph-checkpoint-sqlite>=3.1,<4
+mcp>=1.27,<2
+cryptography>=46,<52
+tokenizers>=0.21,<0.24
+tiktoken>=0.9,<1

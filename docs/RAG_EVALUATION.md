@@ -1,5 +1,65 @@
 # RAG 检索评测与改进决策
 
+## 2026-12-14：混合检索改造（当前线上方案）
+
+### 做了什么
+
+| 环节 | 改造前 | 改造后 |
+| --- | --- | --- |
+| Embedding | `paraphrase-multilingual-MiniLM-L12-v2`（384 维） | `jinaai/jina-embeddings-v2-base-zh`（中英双语，768 维） |
+| 向量候选 | 前 15 个，余弦 ≥ 0.28 | 前 20 个，不设余弦阈值 |
+| 词面候选 | 仅 Cross-Encoder 模式启用；SQL `ILIKE` 匹配汉字二元组 | 始终启用；Python 用 jieba 搜索模式分词（整词保留标识符），Spring 存为 `tsvector` 并建 GIN 索引，按 `ts_rank` 取前 20 |
+| 精确编号 | 保留 | 保留，并始终排在最前 |
+| 重排 | 默认 BM25 保守融合；Cross-Encoder 可选 | 默认本地 Cross-Encoder `bge-reranker-v2-m3-int8` 重排最多 40 个候选；分数 < -3 的片段丢弃（编号命中除外）；模型不可用时回退 BM25 融合 |
+| 没有相关片段时 | 照样给模型前 5 个片段 | 不给片段，并提示模型说明文档中没有找到 |
+| 旧数据 | — | 向量列改为不定维度；启动后后台用已存片段正文重建向量和词面索引 |
+
+### 评测方法
+
+- **开发集**（调参只用它）：`eval_cases.json` + `eval_docs/`，4 份文档，24 道有答案题、10 道无答案题。
+- **锁定测试集**（方案定稿后才跑）：`eval_cases_test.json` + `eval_docs_test/`，5 份真实项目文档快照，50 道有答案题、15 道无答案题。题目由一个不知道检索方案的独立流程编写，多数为换说法的提问。测试时语料是开发集和测试集的 9 份文档合在一起，增加干扰项。
+- 入口：`langgraph-agent/evaluate_hybrid.py`。切块、Embedding、分词、重排都直接调用线上 Python 代码，排序步骤与 `KnowledgeService.retrieve` 一一对应。唯一近似：PostgreSQL 对无位置 `tsvector` 的 `ts_rank`，用“命中的不同查询词个数”模拟。
+- “改造前”数字用 `evaluate_retrieval.py` 中原有的线上规则模拟（MiniLM、前 15 向量 + 0.28 阈值 + 编号 + BM25 保守融合）在同一测试集上得出。
+- 只衡量**证据是否被检索到**，不衡量最终回答是否正确。
+
+### 结果（锁定测试集，50 道有答案题）
+
+| 方案 | 首位证据 | 前 3 | 前 5 | MRR | 候选覆盖 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 改造前线上默认 | 25/50 | 35/50 | 39/50 | 0.615 | 43/50（前 30） |
+| **改造后，Cross-Encoder 主路径** | **44/50** | **47/50** | **47/50** | **0.912** | **50/50** |
+| 改造后，重排模型不可用时的回退 | 35/50 | 44/50 | 47/50 | 0.807 | 50/50 |
+
+- 无答案题：主路径对 15 道题中的 **7 道**不返回任何片段；50 道有答案题中有 1 道被阈值误伤（不返回片段）。开发集上为 9/10 与 1/24。拒答能力有限，仍需提示词让模型说明“文档中没有”。
+- 延迟：本机 CPU 上单次检索（查询 Embedding + 重排最多 40 个候选）中位数 2.4 秒、P95 2.8 秒；回退路径约 0.03 秒。重排是主要耗时，GPU 或减少候选数可降低。
+- 开发集：首位 22/24、前五 23/24、MRR 0.938。
+
+### 选型过程（开发集，同一切块）
+
+| Embedding 模型 | 纯向量前五 | 混合 + Cross-Encoder 首位 |
+| --- | ---: | ---: |
+| paraphrase-multilingual-MiniLM-L12-v2（原） | 19/24 | 21/24 |
+| BAAI/bge-small-zh-v1.5 | 12/24 | 20/24 |
+| paraphrase-multilingual-mpnet-base-v2 | 20/24 | 22/24 |
+| intfloat/multilingual-e5-large（2.2 GB） | 18/24 | 23/24 |
+| **jinaai/jina-embeddings-v2-base-zh** | **24/24** | **23/24** |
+
+jina 模型纯向量就已最好，同时体积只有 e5-large 的约 1/3，所以选它。jieba 分词词面检索的前五为 15/24，汉字二元组 BM25 为 13/24。拒答阈值 -3 在开发集上选定（保留 23/24 有答案题、拒掉 10/10 无答案题）；放到测试集上拒答率明显下降，说明这个阈值对“看起来能答”的近似问题区分度不够。
+
+### 复现
+
+```powershell
+cd langgraph-agent
+$env:HF_HUB_OFFLINE='1'; $env:RAG_RERANK_CACHE_DIR="$PWD\..\.cache\fastembed"
+..\.venv\Scripts\python.exe evaluate_hybrid.py
+..\.venv\Scripts\python.exe evaluate_hybrid.py --cases eval_cases_test.json --docs eval_docs eval_docs_test --detail
+..\.venv\Scripts\python.exe evaluate_hybrid.py --mode bm25 --cases eval_cases_test.json --docs eval_docs eval_docs_test
+```
+
+---
+
+## 历史记录（2026-12-01，改造前）
+
 更新于 2026-12-01。评测入口是 `langgraph-agent/evaluate_retrieval.py`，题目和人工标注证据在 `langgraph-agent/eval_cases.json`。运行方式：
 
 ```powershell

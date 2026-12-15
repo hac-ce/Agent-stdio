@@ -1,0 +1,12 @@
+{
+  "servers": [
+    {
+      "name": "tickets",
+      "transport": "streamable_http",
+      "url": "http://mcp-tickets:8000/mcp",
+      "tools": ["search_tickets", "create_ticket"],
+      "sensitive": ["create_ticket"],
+      "timeoutSeconds": 20
+    }
+  ]
+}

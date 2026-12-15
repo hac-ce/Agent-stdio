@@ -60,6 +60,7 @@ public class BotStore {
             Connection connection = DriverManager.getConnection("jdbc:sqlite:" + file, config.toProperties());
             try (var statement = connection.createStatement()) {
                 statement.execute("PRAGMA busy_timeout = 5000");
+                statement.execute("PRAGMA foreign_keys = ON");
                 statement.execute("SELECT COUNT(*) FROM sqlite_master");
                 statement.execute("CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY, name TEXT NOT NULL, system_prompt TEXT NOT NULL DEFAULT '', default_model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT 'account_pool', mode TEXT NOT NULL DEFAULT 'chat', tools_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
                 boolean hasMode = false, hasTools = false, hasSource = false, hasReviewer = false;
@@ -83,7 +84,9 @@ public class BotStore {
                 statement.execute("CREATE TABLE IF NOT EXISTS chat_turns (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, user_message_id INTEGER NOT NULL, status TEXT NOT NULL, context_json TEXT NOT NULL, assistant_message_id INTEGER, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, UNIQUE(conversation_id, user_message_id))");
                 statement.execute("CREATE INDEX IF NOT EXISTS chat_turns_conversation ON chat_turns(conversation_id, created_at)");
                 statement.execute("CREATE INDEX IF NOT EXISTS chat_turns_queue ON chat_turns(status, created_at)");
-                statement.execute("CREATE UNIQUE INDEX IF NOT EXISTS chat_turns_one_active ON chat_turns(conversation_id) WHERE status IN ('queued','running')");
+                statement.execute("CREATE UNIQUE INDEX IF NOT EXISTS chat_turns_one_unfinished ON chat_turns(conversation_id) WHERE status IN ('queued','running','awaiting_approval','interrupted')");
+                statement.execute("CREATE TABLE IF NOT EXISTS turn_execution (turn_id TEXT PRIMARY KEY, input_json TEXT NOT NULL, approval_json TEXT, decision_json TEXT, FOREIGN KEY(turn_id) REFERENCES chat_turns(id) ON DELETE CASCADE)");
+                statement.execute("CREATE TABLE IF NOT EXISTS turn_tool_events (turn_id TEXT NOT NULL, call_id TEXT NOT NULL, PRIMARY KEY(turn_id,call_id), FOREIGN KEY(turn_id) REFERENCES chat_turns(id) ON DELETE CASCADE)");
                 statement.execute("CREATE TABLE IF NOT EXISTS tool_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT NULL, name TEXT NOT NULL, ok INTEGER NOT NULL, created_at INTEGER NOT NULL)");
                 statement.execute("CREATE INDEX IF NOT EXISTS tool_calls_turn ON tool_calls(turn_id, id)");
                 statement.execute("CREATE TABLE IF NOT EXISTS turn_sources (turn_id TEXT NOT NULL, label TEXT NOT NULL, document_id TEXT NOT NULL, name TEXT NOT NULL, ordinal INTEGER NOT NULL, score REAL NOT NULL, PRIMARY KEY(turn_id,label))");

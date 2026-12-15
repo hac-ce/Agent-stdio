@@ -7,7 +7,9 @@
       "enabled": true,
       "models": ["chat-default"],
       "requestsPerMinute": 30,
-      "maxRequestsTotal": 1000
+      "maxRequestsTotal": 1000,
+      "tokensPerMinute": 60000,
+      "admin": false
     }
   ],
   "providers": [
@@ -33,5 +35,8 @@
         {"provider": "backup", "upstreamModel": "backup-model-name"}
       ]
     }
-  ]
+  ],
+  "prices": {
+    "chat-default": {"promptPer1M": 2.0, "completionPer1M": 8.0, "currency": "CNY"}
+  }
 }
