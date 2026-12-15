@@ -1,6 +1,14 @@
 # Agent-stdio
 
-一个支持多模型、工具调用和文档问答的 Bot 应用。可以为不同用途创建 Bot，分别配置模型、提示词和知识库，再在 Bot 下建立多个会话。提供 Web 界面和 Tauri 桌面客户端。
+一个支持多模型、工具调用和文档问答的 Bot 应用。可以为不同用途创建 Bot，分别配置模型、提示词、知识库和工具，再在 Bot 下建立多个会话。提供 Web 界面和 Tauri 桌面客户端。
+
+主要特性：
+
+- **混合检索 RAG**：向量 + jieba 全文索引 + 精确编号三路召回，Cross-Encoder 重排与相关度阈值；留出测试集 50 题首位命中 25 → 44、MRR 0.615 → 0.912（[评测](docs/RAG_EVALUATION.md)）。
+- **MCP 工具与人工确认**：管理员登记 MCP 服务和工具白名单，用户按 Bot 勾选；写文件、读外部网页等操作通过 LangGraph interrupt 等用户确认，加密检查点与执行回执保证重启后不重复执行。
+- **代码执行沙箱**：Python / Shell 在独立容器中运行，无外网、只读根文件系统、每次执行独立 uid 与资源上限，18 项隔离检查在 CI 中验证（[说明](docs/MCP_TOOLS_SANDBOX.md)）。
+- **模型网关**：OpenAI 兼容，多供应商故障切换，Redis Lua 跨实例限流，按 token 的 TPM 限流、用量计费与供应商熔断（[说明](docs/GATEWAY_TPM_BREAKER.md)）。
+- **上下文预算**：按目标模型 tokenizer 计数，超出窗口的历史由模型增量生成滚动摘要（[说明](docs/CONTEXT_BUDGET.md)）。
 
 ## 界面预览
 
@@ -37,19 +45,22 @@ flowchart LR
     A --> G[Spring WebFlux 网关]
     G --> M1[模型供应商 A]
     G --> M2[模型供应商 B]
-    G --> R[(Redis 限流)]
+    G --> R[(Redis 限流 / TPM)]
     A --> T[网页搜索 / 工作区文件等工具]
+    A --> MB[内置 MCP 工具]
+    A -.内部网络.-> SB[代码执行沙箱]
 ```
 
 | 模块 | 负责的事情 |
 | --- | --- |
 | Vue / Tauri | 登录、Bot 管理、会话、文档上传和来源查看；桌面端复用同一套页面 |
 | Spring Bot | 登录验证、资源归属检查、消息和回合管理、上下文整理、文档检索 |
-| LangGraph Agent | 调用模型，根据模型返回的工具请求执行工具，再把结果交回模型 |
-| Spring Gateway | 校验网关 Key、模型权限和额度，根据路由配置选择供应商 |
+| LangGraph Agent | 调用模型，根据模型返回的工具请求执行工具，再把结果交回模型；敏感操作暂停等待确认 |
+| MCP 工具 / 沙箱 | 内置工具服务（时区、编码、JSON、读网页等）随 Agent 启动；代码执行在独立的 `code-sandbox` 容器中 |
+| Spring Gateway | 校验网关 Key、模型权限和额度，限流与熔断，根据路由配置选择供应商并记录 token 用量 |
 | SQLite | 账号、Bot、会话、消息、回合、记忆和网关用量；Bot 数据按用户分库存储并加密 |
 | PostgreSQL + pgvector | 文档正文、片段和向量，按用户和 Bot 限定检索范围 |
-| Redis | 网关实例共享的每分钟请求限额，Lua 原子检查和登记 |
+| Redis | 网关实例共享的每分钟请求数与 token 限额，Lua 原子检查和登记 |
 
 浏览器使用 Session Cookie 登录，写操作携带 CSRF Token。Spring 取得登录用户后，还会检查 Bot、会话和文档的归属。Spring 调用 Python 使用服务令牌；Python 调用网关使用网关 Key。供应商 API Key 保留在网关侧，不返回浏览器。
 
@@ -87,11 +98,11 @@ sequenceDiagram
 
 SSE 用于通知页面更新，前端同时查询回合状态；页面中的消息从 Spring 读取。它不是把供应商的每个 token 直接透传到浏览器。
 
-网关使用 OpenAI 兼容的聊天接口。一个对外模型名可以映射到多个候选供应商，分别配置真实模型名。首选供应商发生可重试错误时，网关按顺序尝试备选；流式响应已经开始后，不再中途换供应商。网关同时检查 Key 的允许模型、每分钟请求数和累计请求额度。Compose 默认使用 Redis 滚动窗口限流，超限返回 429 和 `Retry-After`，Redis 不可用时返回 503；累计额度与用量仍保存在 SQLite。
+网关使用 OpenAI 兼容的聊天接口。一个对外模型名可以映射到多个候选供应商，分别配置真实模型名。首选供应商发生可重试错误时，网关按顺序尝试备选；流式响应已经开始后，不再中途换供应商。网关同时检查 Key 的允许模型、每分钟请求数和累计请求额度。Compose 默认使用 Redis 滚动窗口限流，超限返回 429 和 `Retry-After`，Redis 不可用时返回 503；累计额度与用量仍保存在 SQLite。Key 可另设每分钟 token 上限：请求前按估算预留，流式响应结束后按上游返回的 usage 结算，并按 Key、模型、日期汇总用量和费用（`GET /v1/usage`）。每个供应商有独立熔断器，连续失败后在冷却期内直接跳过，所有候选都熔断时返回 503。
 
 ### 长会话如何整理上下文
 
-Spring 为每轮保留最多 20 条近期消息，用 UTF-8 字节数粗略估计 token，并始终保留当前提问。被挤出窗口且尚未整理的历史累积到 8 条或约 2,400 字符时，Python 通过当前模型的网关路由发起一次额外请求，把旧消息和上一版摘要合成一份新摘要。模型调用在数据库事务之外执行。Spring 写入摘要和已覆盖的消息 ID，下一轮只从该位置之后取消息。
+Spring 为每轮保留最多 20 条近期消息，由 Python 按目标模型的 tokenizer（DeepSeek 模型用 DeepSeek-V3，其他用 tiktoken o200k）计算 token，从最新消息向前放入预算，并始终保留当前提问；tokenizer 不可用时回退到 UTF-8 字节估算。被挤出窗口且尚未整理的历史累积到 8 条或约 2,400 字符时，Python 通过当前模型的网关路由发起一次额外请求，把旧消息和上一版摘要合成一份新摘要。模型调用在数据库事务之外执行。Spring 写入摘要和已覆盖的消息 ID，下一轮只从该位置之后取消息。
 
 模型调用失败时，本轮用上一版摘要和少量原文摘录继续回答，覆盖位置留待下次更新。消息页仍按原始记录展示。摘要按会话隔离，与跨会话的 Bot 记忆以及文档检索分别处理。
 
@@ -101,7 +112,9 @@ Spring 为每轮保留最多 20 条近期消息，用 UTF-8 字节数粗略估�
 
 Agent 准备写入文件或创建目录时，程序会核对本轮授权和工作区，随后在聊天页显示待确认的操作。允许或拒绝都会让同一个回合继续。Spring 保存执行输入、引用和确认决定，Python 在 `agent_checkpoints` 数据卷里保存加密的 LangGraph 图状态。执行中断后可从聊天页继续回合。文件变更以工具调用 ID 记录执行收据，结果未知的操作会要求核对文件，避免重放写入。轮换 Agent 服务令牌后，持有旧加密状态的回合需要重新开始。
 
-日期差工具使用本地 MCP 子进程。Python Agent 用 stdio 传输 JSON-RPC，先发现工具再调用。服务启动命令由项目固定，模型只填工具参数。其他内置工具继续由 Python 直接执行。
+外部工具通过 MCP 接入。内置的 `builtin` 服务以 stdio 子进程运行，提供日期差、日期加减、时区换算、编码与哈希、文本对比、JSON 取值和 `fetch_url`；管理员可在 `deploy/mcp/mcp-servers.json` 登记更多服务（stdio 或内部地址的 Streamable HTTP），并为每个服务列出允许的工具和需要确认的敏感工具。用户在 Bot 设置中勾选，不能自行填写命令或地址。敏感 MCP 工具与文件写入走同一套确认和执行收据。
+
+`fetch_url` 只访问公网的 80/443 端口，请求前、每次重定向和实际连接的地址都会检查，并且每次调用都需要确认。代码执行由独立的 `code-sandbox` 容器提供（`run_python`、`run_shell`），它只接入无外网的内部网络，根文件系统只读；每次执行使用独立的低权限 uid、临时目录和 CPU / 内存 / 进程数上限，结束后清理该 uid 的全部进程和文件。详见 [MCP 工具与沙箱](docs/MCP_TOOLS_SANDBOX.md)。
 
 ### 文档如何参与回答
 
@@ -112,17 +125,17 @@ flowchart TD
     P --> C[LangChain Text Splitters 切块]
     C --> E[Embedding]
     E --> DB[(pgvector 保存片段和向量)]
-    Q[用户提问] --> QE[问题向量化]
-    QE --> R[限定用户和 Bot 检索候选]
+    Q[用户提问] --> QE[问题向量化 + jieba 分词 + 提取编号]
+    QE --> R[限定用户和 Bot：向量 / 全文 / 编号三路召回]
     DB --> R
-    R --> X[合并编号匹配候选并重排序]
+    R --> X[合并去重，Cross-Encoder 重排，过滤低分片段]
     X --> K[选择最多 5 个片段并标注来源]
     K --> A[加入本轮模型上下文]
     A --> O[保存回答与引用记录]
     O --> UI[前端查看来源及片段]
 ```
 
-默认使用本地 FastEmbed 模型生成 384 维向量，检索采用余弦距离，并补充编号匹配。候选默认经过 BM25 词面重排，也可以配置 Cross-Encoder。检索资料作为参考内容单独传入上下文，不作为工具执行授权。
+默认使用本地 FastEmbed 的 `jinaai/jina-embeddings-v2-base-zh`（768 维）生成向量；片段同时保存 jieba 分词的 `tsvector`（GIN 索引）。检索合并向量前 20、全文前 20 和编号精确匹配，用本地 Cross-Encoder `BAAI/bge-reranker-v2-m3` 重排，低于阈值的片段不送给模型，没有相关片段时提示模型说明文档中没有找到；重排模型不可用时回退到 BM25。更换 Embedding 模型后，Spring 启动时在后台重建旧文档的向量和全文索引。检索资料作为参考内容单独传入上下文，不作为工具执行授权。
 
 PDF 使用文本提取，不包含 OCR。原始文件不会长期保存，需要重新索引时重新上传。文档正文和向量存放在 PostgreSQL，未使用 Bot SQLite 的应用层加密。
 
@@ -269,7 +282,8 @@ docker compose --env-file deploy/deploy.env -f compose.deploy.yaml down
 | `frontend/` | Vue 3、TypeScript、Vite、Tauri |
 | `spring-bot/` | Spring Boot、Spring Security、Bot 业务和知识库接口 |
 | `langgraph-agent/` | FastAPI、LangGraph、工具和文档处理 |
-| `spring-gateway/` | Spring WebFlux、多供应商路由与额度管理 |
+| `spring-gateway/` | Spring WebFlux、多供应商路由、限流、熔断与用量统计 |
+| `code-sandbox/` | 代码执行沙箱（MCP Streamable HTTP）及其容器隔离测试 |
 | `deploy/` | Nginx、容器构建和部署配置 |
 
 本机开发需要 JDK 21、Node.js 和 Python 3.11+。Java 模块附带 Maven Wrapper，Python 依赖在 `langgraph-agent/requirements.txt`。桌面开发命令：
@@ -284,6 +298,6 @@ npm run desktop:build
 
 桌面端仍连接后端服务，先启动 Compose；默认地址为 `http://127.0.0.1:8088`。Windows 构建环境和地址配置见 [桌面部署说明](deploy/README.md#windows-桌面客户端)。
 
-GitHub Actions 检查前端、Python、两个 Spring 服务和模拟供应商集成链路，并构建 Windows 安装包；`v*` 标签用于发布安装包，不会自动部署服务器。配置见 [CI 工作流](.github/workflows/ci-cd.yml)。
+GitHub Actions 检查前端、Python、两个 Spring 服务、模拟供应商集成链路、Redis 限流、TPM 与熔断、Docker 全链路和沙箱隔离，并构建 Windows 安装包；`v*` 标签用于发布安装包，不会自动部署服务器。配置见 [CI 工作流](.github/workflows/ci-cd.yml)。
 
-[部署说明](deploy/README.md) · [RAG 评测与重排配置](docs/RAG_EVALUATION.md) · [网关限流与压测](docs/GATEWAY_REDIS_LOAD.md) · [许可证](LICENSE)
+[部署说明](deploy/README.md) · [RAG 评测与重排配置](docs/RAG_EVALUATION.md) · [网关限流与压测](docs/GATEWAY_REDIS_LOAD.md) · [TPM 与熔断](docs/GATEWAY_TPM_BREAKER.md) · [MCP 工具与沙箱](docs/MCP_TOOLS_SANDBOX.md) · [上下文预算](docs/CONTEXT_BUDGET.md) · [许可证](LICENSE)
